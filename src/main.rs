@@ -20,6 +20,10 @@ const LISTEN_ADDR: &str = "127.0.0.1:8888"; // ganti 0.0.0.0 kalau mau diakses d
 const DEFAULT_BACKENDS: &[&str] = &[
     "127.0.0.1:8080",
     "127.0.0.1:8082",
+    "127.0.0.1:8086",
+    "127.0.0.1:8087",
+    "127.0.0.1:8089",
+    "127.0.0.1:8090",
 ];
 
 const HEALTH_PATH: &str = "/health";
