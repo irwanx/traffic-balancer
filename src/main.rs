@@ -1006,8 +1006,10 @@ canvas.chart{width:100%;height:150px;display:block}
 .barlabel{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-top:6px}
 .err{margin-top:12px;font-size:12px;color:var(--down);word-break:break-word}
 .panel{padding:20px 22px}
-.panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(430px,100%),1fr));gap:14px;align-items:start}
-.panel.wide{grid-column:1/-1}
+.panels{columns:2;column-gap:14px}
+.panels>.panel{break-inside:avoid;margin-bottom:14px}
+.panel.wide{column-span:all}
+@media(max-width:820px){.panels{columns:1}}
 .panel h2{font-size:14px;font-weight:650;letter-spacing:.02em;margin-bottom:12px}
 .slow-row{display:flex;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid rgba(255,255,255,.07);font-size:13px;flex-wrap:wrap}
 .slow-row:first-of-type{border-top:none}
@@ -1085,7 +1087,8 @@ async function refresh(){
    return '<div class="slow-row"><b style="min-width:190px;font-family:ui-monospace,Menlo,monospace;font-weight:600">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No endpoint traffic yet.</div>';
   document.getElementById('countries').innerHTML=(s.countries&&s.countries.length)?s.countries.map(function(p){
-   return '<div class="slow-row"><b style="min-width:60px">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+   var flag=p.name.split('').map(function(ch){return String.fromCodePoint(127397+ch.charCodeAt(0))}).join('');
+   return '<div class="slow-row"><b style="min-width:86px"><span style="font-size:17px;vertical-align:-2px">'+flag+'</span> '+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No country data yet.</div>';
   document.getElementById('incidents').innerHTML=(s.incidents&&s.incidents.length)?s.incidents.map(function(e){
    var col=e.event==='down'?'var(--down)':e.event==='degraded'?'var(--deg)':e.event==='draining'?'#c4b5fd':'var(--up)';
