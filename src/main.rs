@@ -80,6 +80,10 @@ struct Backend {
     breaker_until: AtomicU64,
     last_req_count: AtomicU64,
     last_5xx_count: AtomicU64,
+    healing: AtomicBool,
+    last_heal: AtomicU64,
+    up_secs: AtomicU64,
+    down_secs: AtomicU64,
     last_error: Mutex<String>,
 }
 
@@ -107,6 +111,10 @@ impl Backend {
             breaker_until: AtomicU64::new(0),
             last_req_count: AtomicU64::new(0),
             last_5xx_count: AtomicU64::new(0),
+            healing: AtomicBool::new(false),
+            last_heal: AtomicU64::new(0),
+            up_secs: AtomicU64::new(0),
+            down_secs: AtomicU64::new(0),
             last_error: Mutex::new(String::new()),
         }
     }
@@ -184,6 +192,8 @@ struct AlertState {
     last_total_req: u64,
     last_total_5xx: u64,
     last_spike_alert: u64,
+    prev_state: Vec<String>,
+    last_report_day: u64,
 }
 
 struct HistorySample {
@@ -206,6 +216,8 @@ struct State {
     lag_degraded_ms: u64,
     platforms: Mutex<HashMap<String, PlatformStat>>,
     endpoints: Mutex<HashMap<String, PlatformStat>>,
+    countries: Mutex<HashMap<String, PlatformStat>>,
+    incidents: Mutex<VecDeque<(u64, usize, String)>>,
     alerts: Mutex<AlertState>,
     history: Mutex<VecDeque<HistorySample>>,
     hist_last_req: AtomicU64,
@@ -416,17 +428,41 @@ fn telegram_alert(text: String) {
     });
 }
 
-fn check_alerts(state: &State) {
+fn check_alerts(state: &Arc<State>, interval_secs: u64) {
     let now = now_unix();
     let mut msgs: Vec<String> = Vec::new();
     if let Ok(mut a) = state.alerts.lock() {
         if a.down_alerted.len() != state.backends.len() {
             a.down_alerted = vec![false; state.backends.len()];
             a.degraded_alerted = vec![false; state.backends.len()];
+            a.prev_state = vec!["up".to_string(); state.backends.len()];
         }
         for (i, b) in state.backends.iter().enumerate() {
             let healthy = b.healthy.load(Ordering::Relaxed);
             let degraded = b.degraded.load(Ordering::Relaxed);
+            if healthy {
+                b.up_secs.fetch_add(interval_secs, Ordering::Relaxed);
+            } else {
+                b.down_secs.fetch_add(interval_secs, Ordering::Relaxed);
+            }
+            let cur_state = if b.drained.load(Ordering::Relaxed) {
+                "draining"
+            } else if !healthy {
+                "down"
+            } else if degraded {
+                "degraded"
+            } else {
+                "up"
+            };
+            if a.prev_state[i] != cur_state {
+                if let Ok(mut inc) = state.incidents.lock() {
+                    inc.push_back((now, i + 1, cur_state.to_string()));
+                    while inc.len() > 50 {
+                        inc.pop_front();
+                    }
+                }
+                a.prev_state[i] = cur_state.to_string();
+            }
             let since = b.state_since.load(Ordering::Relaxed);
             let dur = now.saturating_sub(since);
             if !healthy && dur >= 60 && !a.down_alerted[i] {
@@ -446,6 +482,41 @@ fn check_alerts(state: &State) {
             }
             if !degraded {
                 a.degraded_alerted[i] = false;
+            }
+            // Self-healing: down >= 180s atau degraded >= 300s ->
+            // drain, restart clone via PM2, undrain. Cooldown 30 menit,
+            // hanya kalau mayoritas server lain sehat.
+            let heal_enabled = std::env::var("SELF_HEAL").map(|v| v != "0").unwrap_or(true);
+            let stuck = (!healthy && dur >= 180) || (healthy && degraded && dur >= 300);
+            if heal_enabled
+                && stuck
+                && !b.drained.load(Ordering::Relaxed)
+                && !b.healing.load(Ordering::Relaxed)
+                && now.saturating_sub(b.last_heal.load(Ordering::Relaxed)) >= 1800
+                && state.healthy_count() >= state.backends.len() / 2
+            {
+                b.healing.store(true, Ordering::Relaxed);
+                b.last_heal.store(now, Ordering::Relaxed);
+                msgs.push(format!(
+                    "🛠 Server {} stuck {} for {}s, self-healing: drain + restart",
+                    i + 1, cur_state, dur
+                ));
+                let st = state.clone();
+                std::thread::spawn(move || {
+                    let b = &st.backends[i];
+                    b.drained.store(true, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_secs(5));
+                    let name = if i == 0 { "api".to_string() } else { format!("api{}", i + 1) };
+                    let cmd = std::env::var("SELF_HEAL_CMD").unwrap_or_else(|_| {
+                        "export PATH=/root/.nvm/versions/node/v26.15.1/bin:$PATH; pm2 restart {name}".to_string()
+                    });
+                    let cmd = cmd.replace("{name}", &name).replace("{server}", &(i + 1).to_string());
+                    let _ = std::process::Command::new("sh").arg("-c").arg(&cmd).output();
+                    std::thread::sleep(Duration::from_secs(25));
+                    b.drained.store(false, Ordering::Relaxed);
+                    b.healing.store(false, Ordering::Relaxed);
+                    telegram_alert(format!("🛠 Server {} self-healing done, back in rotation", i + 1));
+                });
             }
             // Circuit breaker: 5xx > 20% dari >= 30 request sejak cek
             // terakhir -> penalti skor 60 detik.
@@ -477,6 +548,44 @@ fn check_alerts(state: &State) {
         }
         a.last_total_req = total_req;
         a.last_total_5xx = total_5xx;
+    }
+    // Laporan harian 00:00 WIB (UTC+7)
+    {
+        let wib = now + 7 * 3600;
+        let day = wib / 86400;
+        let secs_of_day = wib % 86400;
+        let mut do_report = false;
+        if let Ok(mut a) = state.alerts.lock() {
+            if secs_of_day < 300 && a.last_report_day != day && a.last_report_day != 0 {
+                do_report = true;
+            }
+            if a.last_report_day == 0 {
+                a.last_report_day = day;
+            } else if do_report {
+                a.last_report_day = day;
+            }
+        }
+        if do_report {
+            let total_req: u64 = state.backends.iter().map(|b| b.requests.load(Ordering::Relaxed)).sum();
+            let total_5xx: u64 = state.backends.iter().map(|b| b.status_5xx.load(Ordering::Relaxed)).sum();
+            let top = state
+                .platforms
+                .lock()
+                .ok()
+                .and_then(|m| m.iter().max_by_key(|(_, p)| p.requests).map(|(n, p)| format!("{} ({} req)", n, p.requests)))
+                .unwrap_or_else(|| "-".to_string());
+            let incidents = state.incidents.lock().map(|i| i.len()).unwrap_or(0);
+            msgs.push(format!(
+                "📊 Daily report (since balancer start): {} requests, {} 5xx ({:.2}%), top platform {}, {} incidents logged, {}/{} servers healthy",
+                total_req,
+                total_5xx,
+                if total_req > 0 { total_5xx as f64 * 100.0 / total_req as f64 } else { 0.0 },
+                top,
+                incidents,
+                state.healthy_count(),
+                state.backends.len()
+            ));
+        }
     }
     for m in msgs {
         println!("[alert] {}", m);
@@ -531,7 +640,7 @@ async fn health_loop(state: Arc<State>, interval_secs: u64) {
         for h in handles {
             let _ = h.await;
         }
-        check_alerts(&state);
+        check_alerts(&state, interval_secs);
         sample_history(&state);
         let (my, rd) = tokio::join!(tcp_latency("127.0.0.1:3306"), tcp_latency("127.0.0.1:6379"));
         if let Ok(mut s) = state.svc_latency_ms.lock() {
@@ -654,6 +763,28 @@ fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ")
 }
 
+fn percentile(state: &State, pct: u64) -> u64 {
+    let mut counts = [0u64; 9];
+    for b in &state.backends {
+        for i in 0..9 {
+            counts[i] += b.hist[i].load(Ordering::Relaxed);
+        }
+    }
+    let total: u64 = counts.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let target = (total * pct).div_ceil(100);
+    let mut acc = 0;
+    for i in 0..9 {
+        acc += counts[i];
+        if acc >= target {
+            return if i < 8 { HIST_BUCKETS[i] } else { 5000 };
+        }
+    }
+    5000
+}
+
 fn status_json(state: &State) -> String {
     let mut out = String::from("{");
     out.push_str(&format!(
@@ -670,7 +801,7 @@ fn status_json(state: &State) -> String {
         let hist: Vec<String> = b.hist.iter().map(|h| h.load(Ordering::Relaxed).to_string()).collect();
         let err = b.last_error.lock().map(|e| e.clone()).unwrap_or_default();
         out.push_str(&format!(
-            "{{\"label\":\"Server {}\",\"state\":\"{}\",\"inflight\":{},\"requests\":{},\"errors\":{},\"timeouts\":{},\"status_5xx\":{},\"ewma_ms\":{},\"lag_ms\":{},\"bytes_in\":{},\"bytes_out\":{},\"transitions\":{},\"state_since\":{},\"hist\":[{}],\"weight\":{},\"circuit_open\":{},\"last_error\":\"{}\"}}",
+            "{{\"label\":\"Server {}\",\"state\":\"{}\",\"inflight\":{},\"requests\":{},\"errors\":{},\"timeouts\":{},\"status_5xx\":{},\"ewma_ms\":{},\"lag_ms\":{},\"bytes_in\":{},\"bytes_out\":{},\"transitions\":{},\"state_since\":{},\"hist\":[{}],\"weight\":{},\"circuit_open\":{},\"uptime_pct\":{},\"last_error\":\"{}\"}}",
             i + 1,
             if b.drained.load(Ordering::Relaxed) {
                 "draining"
@@ -695,6 +826,11 @@ fn status_json(state: &State) -> String {
             hist.join(","),
             b.weight,
             now_unix() < b.breaker_until.load(Ordering::Relaxed),
+            {
+                let up = b.up_secs.load(Ordering::Relaxed) as f64;
+                let down = b.down_secs.load(Ordering::Relaxed) as f64;
+                if up + down > 0.0 { (up * 10000.0 / (up + down)).round() / 100.0 } else { 100.0 }
+            },
             json_escape(&err)
         ));
     }
@@ -741,6 +877,38 @@ fn status_json(state: &State) -> String {
                 e.at, e.method, json_escape(&e.path),
                 state.backends.iter().position(|b| b.addr == e.backend).map(|i| format!("Server {}", i + 1)).unwrap_or_else(|| "Server ?".to_string()),
                 e.ms, e.status
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "],\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{}",
+        percentile(state, 50),
+        percentile(state, 95),
+        percentile(state, 99)
+    ));
+    out.push_str(",\"countries\":[");
+    if let Ok(map) = state.countries.lock() {
+        let mut rows: Vec<(&String, &PlatformStat)> = map.iter().collect();
+        rows.sort_by(|a, b| b.1.requests.cmp(&a.1.requests));
+        for (i, (name, p)) in rows.iter().take(15).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{}}}",
+                name, p.requests, p.status_5xx, p.ewma_ms
+            ));
+        }
+    }
+    out.push_str("],\"incidents\":[");
+    if let Ok(inc) = state.incidents.lock() {
+        for (i, (at, server, ev)) in inc.iter().rev().take(10).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"at\":{},\"server\":{},\"event\":\"{}\"}}",
+                at, server, ev
             ));
         }
     }
@@ -860,6 +1028,8 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 <section class="glass panel" style="margin-bottom:22px"><h2>Last hour</h2><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
 <section class="glass panel" style="margin-bottom:22px"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
 <section class="glass panel" style="margin-bottom:22px"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
+<section class="glass panel" style="margin-bottom:22px"><h2>Top countries</h2><div id="countries"><div class="empty">loading…</div></div></section>
+<section class="glass panel" style="margin-bottom:22px"><h2>Recent incidents</h2><div id="incidents"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
 <footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
 </div>
@@ -878,6 +1048,7 @@ async function refresh(){
    stat('Total requests',fmt(s.total_requests),'errors '+fmt(s.total_errors))+
    stat('Load',sv.load[0].toFixed(2),sv.load.join(' / ')+' · '+sv.cpus+' CPU')+
    stat('Free RAM',mb(sv.mem_avail_mb),'of '+mb(sv.mem_total_mb)+' · swap '+mb(sv.swap_used_mb))+
+   stat('Latency p95',fmt(s.p95_ms)+' ms','p50 '+fmt(s.p50_ms)+' ms · p99 '+fmt(s.p99_ms)+' ms')+
    stat('Database / Cache',(s.database_tcp_ms<0?'—':s.database_tcp_ms+'ms')+' <span style="color:var(--dim);font-size:18px">/</span> '+(s.cache_tcp_ms<0?'—':s.cache_tcp_ms+'ms'),'TCP latency');
   document.getElementById('backends').innerHTML=s.backends.map(function(b){
    var pct=Math.min(100,Math.round(b.ewma_ms/10));
@@ -893,6 +1064,7 @@ async function refresh(){
    '<div><span>Traffic out</span><b>'+mb(Math.round(b.bytes_out/1048576))+'</b></div>'+
    '<div><span>Weight</span><b>'+b.weight+'</b></div>'+
    '<div><span>Circuit</span><b>'+(b.circuit_open?'open':'closed')+'</b></div>'+
+   '<div><span>Uptime</span><b>'+b.uptime_pct+'%</b></div>'+
    '</div>'+
    '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
    '<div class="barlabel"><span>EWMA latency '+b.ewma_ms+' ms</span><span>event-loop lag '+b.lag_ms+' ms</span></div>'+
@@ -908,6 +1080,13 @@ async function refresh(){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
    return '<div class="slow-row"><b style="min-width:190px;font-family:ui-monospace,Menlo,monospace;font-weight:600">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No endpoint traffic yet.</div>';
+  document.getElementById('countries').innerHTML=(s.countries&&s.countries.length)?s.countries.map(function(p){
+   return '<div class="slow-row"><b style="min-width:60px">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+  }).join(''):'<div class="empty">No country data yet.</div>';
+  document.getElementById('incidents').innerHTML=(s.incidents&&s.incidents.length)?s.incidents.map(function(e){
+   var col=e.event==='down'?'var(--down)':e.event==='degraded'?'var(--deg)':e.event==='draining'?'#c4b5fd':'var(--up)';
+   return '<div class="slow-row"><time>'+new Date(e.at*1000).toLocaleTimeString('en-US')+'</time><b>Server '+e.server+'</b><span style="color:'+col+'">'+e.event+'</span></div>';
+  }).join(''):'<div class="empty">No incidents. All quiet.</div>';
   document.getElementById('slow').innerHTML=s.slow.length?s.slow.slice(0,5).map(function(e){
    return '<div class="slow-row"><time>'+new Date(e.at*1000).toLocaleTimeString('en-US')+'</time><b>'+e.method+'</b><span class="path">'+e.path+'</span><span style="color:var(--dim)">→ '+e.backend+' · '+e.status+'</span><span class="ms">'+fmt(e.ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No slow requests yet. Nice.</div>';
@@ -1017,6 +1196,12 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
     for h in HOP_HEADERS {
         headers.remove(h);
     }
+    let country = parts
+        .headers
+        .get("cf-ipcountry")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let idempotent = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
     let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
 
@@ -1045,6 +1230,9 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
             Ok(Ok(resp)) => {
                 let status = resp.status();
                 state.record_platform(&pq, status.as_u16(), ms);
+                if country.len() == 2 && country.chars().all(|c| c.is_ascii_uppercase()) {
+                    State::record_stat(&state.countries, &country, status.as_u16(), ms);
+                }
                 // 503 = platform maintenance (sengaja off), bukan error.
                 if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
                     b.status_5xx.fetch_add(1, Ordering::Relaxed);
@@ -1152,6 +1340,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lag_degraded_ms,
         platforms: Mutex::new(HashMap::new()),
         endpoints: Mutex::new(HashMap::new()),
+        countries: Mutex::new(HashMap::new()),
+        incidents: Mutex::new(VecDeque::new()),
         alerts: Mutex::new(AlertState::default()),
         history: Mutex::new(VecDeque::new()),
         hist_last_req: AtomicU64::new(0),
