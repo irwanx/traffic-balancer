@@ -76,6 +76,10 @@ struct Backend {
     hist: [AtomicU64; 9],
     transitions: AtomicU64,
     state_since: AtomicU64,
+    drained: AtomicBool,
+    breaker_until: AtomicU64,
+    last_req_count: AtomicU64,
+    last_5xx_count: AtomicU64,
     last_error: Mutex<String>,
 }
 
@@ -99,6 +103,10 @@ impl Backend {
             hist: Default::default(),
             transitions: AtomicU64::new(0),
             state_since: AtomicU64::new(now_unix()),
+            drained: AtomicBool::new(false),
+            breaker_until: AtomicU64::new(0),
+            last_req_count: AtomicU64::new(0),
+            last_5xx_count: AtomicU64::new(0),
             last_error: Mutex::new(String::new()),
         }
     }
@@ -145,6 +153,9 @@ impl Backend {
         if self.degraded.load(Ordering::Relaxed) {
             s += 5000;
         }
+        if now_unix() < self.breaker_until.load(Ordering::Relaxed) {
+            s += 20000;
+        }
         // Bobot < 1 = server dikasih jatah lebih sedikit (skor dinaikkan).
         (s as f64 / self.weight) as u64
     }
@@ -175,6 +186,14 @@ struct AlertState {
     last_spike_alert: u64,
 }
 
+struct HistorySample {
+    at: u64,
+    req_per_min: u64,
+    ewma_ms: u64,
+    load_x100: u64,
+    status_5xx: u64,
+}
+
 struct State {
     backends: Vec<Backend>,
     counter: AtomicUsize,
@@ -187,6 +206,10 @@ struct State {
     lag_degraded_ms: u64,
     platforms: Mutex<HashMap<String, PlatformStat>>,
     alerts: Mutex<AlertState>,
+    history: Mutex<VecDeque<HistorySample>>,
+    hist_last_req: AtomicU64,
+    hist_last_5xx: AtomicU64,
+    hist_last_at: AtomicU64,
 }
 
 impl State {
@@ -226,12 +249,18 @@ impl State {
             let healthy: Vec<usize> = rotated
                 .iter()
                 .copied()
-                .filter(|&i| self.backends[i].healthy.load(Ordering::Relaxed))
+                .filter(|&i| {
+                    self.backends[i].healthy.load(Ordering::Relaxed)
+                        && !self.backends[i].drained.load(Ordering::Relaxed)
+                })
                 .collect();
             return if healthy.is_empty() { rotated } else { healthy };
         }
         let mut pool: Vec<usize> = (0..n)
-            .filter(|&i| self.backends[i].healthy.load(Ordering::Relaxed))
+            .filter(|&i| {
+                self.backends[i].healthy.load(Ordering::Relaxed)
+                    && !self.backends[i].drained.load(Ordering::Relaxed)
+            })
             .collect();
         if pool.is_empty() {
             pool = (0..n).collect();
@@ -410,6 +439,19 @@ fn check_alerts(state: &State) {
             if !degraded {
                 a.degraded_alerted[i] = false;
             }
+            // Circuit breaker: 5xx > 20% dari >= 30 request sejak cek
+            // terakhir -> penalti skor 60 detik.
+            let req_now = b.requests.load(Ordering::Relaxed);
+            let x5_now = b.status_5xx.load(Ordering::Relaxed);
+            let d_req = req_now.saturating_sub(b.last_req_count.swap(req_now, Ordering::Relaxed));
+            let d_5xx = x5_now.saturating_sub(b.last_5xx_count.swap(x5_now, Ordering::Relaxed));
+            if d_req >= 30 && d_5xx * 5 > d_req && now >= b.breaker_until.load(Ordering::Relaxed) {
+                b.breaker_until.store(now + 60, Ordering::Relaxed);
+                msgs.push(format!(
+                    "🟠 Server {} circuit breaker OPEN 60s (5xx {}/{})",
+                    i + 1, d_5xx, d_req
+                ));
+            }
         }
         // 5xx spike: delta sejak cek terakhir (503 maintenance tidak dihitung)
         let total_req: u64 = state.backends.iter().map(|b| b.requests.load(Ordering::Relaxed)).sum();
@@ -434,6 +476,40 @@ fn check_alerts(state: &State) {
     }
 }
 
+fn sample_history(state: &State) {
+    let now = now_unix();
+    let total_req: u64 = state.backends.iter().map(|b| b.requests.load(Ordering::Relaxed)).sum();
+    let total_5xx: u64 = state.backends.iter().map(|b| b.status_5xx.load(Ordering::Relaxed)).sum();
+    let last_at = state.hist_last_at.swap(now, Ordering::Relaxed);
+    let d_req = total_req.saturating_sub(state.hist_last_req.swap(total_req, Ordering::Relaxed));
+    let d_5xx = total_5xx.saturating_sub(state.hist_last_5xx.swap(total_5xx, Ordering::Relaxed));
+    let elapsed = now.saturating_sub(last_at).max(1);
+    let ewma = if state.backends.is_empty() {
+        0
+    } else {
+        state.backends.iter().map(|b| b.ewma_ms.load(Ordering::Relaxed)).sum::<u64>()
+            / state.backends.len() as u64
+    };
+    let load_x100 = read_proc("/proc/loadavg")
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|v| (v * 100.0) as u64)
+        .unwrap_or(0);
+    if let Ok(mut h) = state.history.lock() {
+        h.push_back(HistorySample {
+            at: now,
+            req_per_min: d_req * 60 / elapsed,
+            ewma_ms: ewma,
+            load_x100,
+            status_5xx: d_5xx,
+        });
+        while h.len() > 720 {
+            h.pop_front();
+        }
+    }
+}
+
 async fn health_loop(state: Arc<State>, interval_secs: u64) {
     let mut tick = interval_at(
         tokio::time::Instant::now(),
@@ -448,6 +524,7 @@ async fn health_loop(state: Arc<State>, interval_secs: u64) {
             let _ = h.await;
         }
         check_alerts(&state);
+        sample_history(&state);
         let (my, rd) = tokio::join!(tcp_latency("127.0.0.1:3306"), tcp_latency("127.0.0.1:6379"));
         if let Ok(mut s) = state.svc_latency_ms.lock() {
             *s = (my, rd);
@@ -585,9 +662,11 @@ fn status_json(state: &State) -> String {
         let hist: Vec<String> = b.hist.iter().map(|h| h.load(Ordering::Relaxed).to_string()).collect();
         let err = b.last_error.lock().map(|e| e.clone()).unwrap_or_default();
         out.push_str(&format!(
-            "{{\"label\":\"Server {}\",\"state\":\"{}\",\"inflight\":{},\"requests\":{},\"errors\":{},\"timeouts\":{},\"status_5xx\":{},\"ewma_ms\":{},\"lag_ms\":{},\"bytes_in\":{},\"bytes_out\":{},\"transitions\":{},\"state_since\":{},\"hist\":[{}],\"weight\":{},\"last_error\":\"{}\"}}",
+            "{{\"label\":\"Server {}\",\"state\":\"{}\",\"inflight\":{},\"requests\":{},\"errors\":{},\"timeouts\":{},\"status_5xx\":{},\"ewma_ms\":{},\"lag_ms\":{},\"bytes_in\":{},\"bytes_out\":{},\"transitions\":{},\"state_since\":{},\"hist\":[{}],\"weight\":{},\"circuit_open\":{},\"last_error\":\"{}\"}}",
             i + 1,
-            if !b.healthy.load(Ordering::Relaxed) {
+            if b.drained.load(Ordering::Relaxed) {
+                "draining"
+            } else if !b.healthy.load(Ordering::Relaxed) {
                 "down"
             } else if b.degraded.load(Ordering::Relaxed) {
                 "degraded"
@@ -607,6 +686,7 @@ fn status_json(state: &State) -> String {
             b.state_since.load(Ordering::Relaxed),
             hist.join(","),
             b.weight,
+            now_unix() < b.breaker_until.load(Ordering::Relaxed),
             json_escape(&err)
         ));
     }
@@ -639,6 +719,18 @@ fn status_json(state: &State) -> String {
                 e.at, e.method, json_escape(&e.path),
                 state.backends.iter().position(|b| b.addr == e.backend).map(|i| format!("Server {}", i + 1)).unwrap_or_else(|| "Server ?".to_string()),
                 e.ms, e.status
+            ));
+        }
+    }
+    out.push_str("],\"history\":[");
+    if let Ok(h) = state.history.lock() {
+        for (i, x) in h.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"at\":{},\"req_per_min\":{},\"ewma_ms\":{},\"load_x100\":{},\"status_5xx\":{}}}",
+                x.at, x.req_per_min, x.ewma_ms, x.load_x100, x.status_5xx
             ));
         }
     }
@@ -711,6 +803,10 @@ h1 span{background:linear-gradient(90deg,#93c5fd,#c4b5fd,#67e8f9);-webkit-backgr
 .badge.up{color:var(--up);border-color:rgba(52,211,153,.4);background:rgba(52,211,153,.1)}
 .badge.degraded{color:var(--deg);border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.1)}
 .badge.down{color:var(--down);border-color:rgba(251,113,133,.4);background:rgba(251,113,133,.1)}
+.badge.draining{color:#c4b5fd;border-color:rgba(196,181,253,.45);background:rgba(196,181,253,.12)}
+canvas.chart{width:100%;height:150px;display:block}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--dim);margin-top:8px;flex-wrap:wrap}
+.legend i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:6px}
 .rows{display:grid;grid-template-columns:1fr 1fr;gap:9px 14px;font-size:13px}
 .rows div{display:flex;justify-content:space-between;gap:8px}
 .rows span{color:var(--dim)}
@@ -739,6 +835,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 </header>
 <section class="stats" id="stats"></section>
 <section class="grid" id="backends"></section>
+<section class="glass panel" style="margin-bottom:22px"><h2>Last hour</h2><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
 <section class="glass panel" style="margin-bottom:22px"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
 <footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
@@ -772,12 +869,14 @@ async function refresh(){
    '<div><span>Traffic in</span><b>'+mb(Math.round(b.bytes_in/1048576))+'</b></div>'+
    '<div><span>Traffic out</span><b>'+mb(Math.round(b.bytes_out/1048576))+'</b></div>'+
    '<div><span>Weight</span><b>'+b.weight+'</b></div>'+
+   '<div><span>Circuit</span><b>'+(b.circuit_open?'open':'closed')+'</b></div>'+
    '</div>'+
    '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
    '<div class="barlabel"><span>EWMA latency '+b.ewma_ms+' ms</span><span>event-loop lag '+b.lag_ms+' ms</span></div>'+
    (b.state!=='up'&&b.last_error?'<div class="err">'+b.last_error+'</div>':'')+
    '</article>';
   }).join('');
+  drawChart(s.history||[]);
   document.getElementById('platforms').innerHTML=(s.platforms&&s.platforms.length)?s.platforms.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
    return '<div class="slow-row"><b style="min-width:130px">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
@@ -788,6 +887,25 @@ async function refresh(){
  }catch(e){
   document.getElementById('live').textContent='connection to balancer failed, retrying…';
  }
+}
+function drawChart(h){
+ var c=document.getElementById('chart');if(!c)return;
+ var ctx=c.getContext('2d');var W=c.width,H=c.height;
+ ctx.clearRect(0,0,W,H);
+ if(h.length<2){ctx.fillStyle='rgba(244,246,251,.5)';ctx.font='13px system-ui';ctx.fillText('collecting data…',12,24);return}
+ var series=[{k:'req_per_min',col:'#38bdf8'},{k:'ewma_ms',col:'#e879f9'},{k:'load_x100',col:'#fbbf24'}];
+ series.forEach(function(sr){
+  var max=1;h.forEach(function(x){if(x[sr.k]>max)max=x[sr.k]});
+  ctx.beginPath();
+  h.forEach(function(x,i){
+   var px=i/(h.length-1)*(W-16)+8;
+   var py=H-10-(x[sr.k]/max)*(H-28);
+   if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+  });
+  ctx.strokeStyle=sr.col;ctx.lineWidth=2;ctx.lineJoin='round';ctx.stroke();
+  ctx.lineTo(W-8,H-10);ctx.lineTo(8,H-10);ctx.closePath();
+  ctx.globalAlpha=.10;ctx.fillStyle=sr.col;ctx.fill();ctx.globalAlpha=1;
+ });
 }
 refresh();setInterval(refresh,3000);
 </script></body></html>"##;
@@ -811,6 +929,41 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         }
         "/__dashboard" => {
             return Ok(text(StatusCode::OK, "text/html; charset=utf-8", DASHBOARD));
+        }
+        "/__drain" => {
+            // Token = BOT_TOKEN (secret yang sudah dimiliki admin).
+            let expected = std::env::var("BALANCER_ADMIN_TOKEN")
+                .or_else(|_| std::env::var("BOT_TOKEN"))
+                .unwrap_or_default();
+            let given = req
+                .headers()
+                .get("x-admin-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if expected.is_empty() || given != expected {
+                return Ok(text(StatusCode::UNAUTHORIZED, "text/plain", "unauthorized"));
+            }
+            let q = req.uri().query().unwrap_or("");
+            let mut server = 0usize;
+            let mut on = true;
+            for part in q.split('&') {
+                let mut kv = part.splitn(2, '=');
+                match (kv.next(), kv.next()) {
+                    (Some("server"), Some(v)) => server = v.parse().unwrap_or(0),
+                    (Some("state"), Some(v)) => on = v != "off",
+                    _ => {}
+                }
+            }
+            if server == 0 || server > state.backends.len() {
+                return Ok(text(StatusCode::BAD_REQUEST, "text/plain", "server must be 1..=8"));
+            }
+            state.backends[server - 1].drained.store(on, Ordering::Relaxed);
+            println!("[drain] Server {} {}", server, if on { "ON" } else { "OFF" });
+            return Ok(text(
+                StatusCode::OK,
+                "text/plain",
+                format!("Server {} drain {}", server, if on { "on" } else { "off" }),
+            ));
         }
         _ => {}
     }
@@ -881,7 +1034,17 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
                     state.log_slow(SlowEntry {
                         at: now_unix(),
                         method: parts.method.to_string(),
-                        path: pq.chars().take(120).collect(),
+                        path: {
+                            let ep = pq.split('?').next().unwrap_or("/");
+                            match pq.split("category_p=").nth(1) {
+                                Some(rest) => format!(
+                                    "{} · {}",
+                                    ep,
+                                    rest.split('&').next().unwrap_or("")
+                                ),
+                                None => ep.to_string(),
+                            }
+                        },
                         backend: b.addr.clone(),
                         ms,
                         status: status.as_u16(),
@@ -962,6 +1125,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lag_degraded_ms,
         platforms: Mutex::new(HashMap::new()),
         alerts: Mutex::new(AlertState::default()),
+        history: Mutex::new(VecDeque::new()),
+        hist_last_req: AtomicU64::new(0),
+        hist_last_5xx: AtomicU64::new(0),
+        hist_last_at: AtomicU64::new(now_unix()),
     });
 
     // Cek awal sebelum menerima trafik
