@@ -1006,6 +1006,8 @@ canvas.chart{width:100%;height:150px;display:block}
 .barlabel{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-top:6px}
 .err{margin-top:12px;font-size:12px;color:var(--down);word-break:break-word}
 .panel{padding:20px 22px}
+.panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(430px,100%),1fr));gap:14px;align-items:start}
+.panel.wide{grid-column:1/-1}
 .panel h2{font-size:14px;font-weight:650;letter-spacing:.02em;margin-bottom:12px}
 .slow-row{display:flex;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid rgba(255,255,255,.07);font-size:13px;flex-wrap:wrap}
 .slow-row:first-of-type{border-top:none}
@@ -1025,12 +1027,14 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 </header>
 <section class="stats" id="stats"></section>
 <section class="grid" id="backends"></section>
-<section class="glass panel" style="margin-bottom:22px"><h2>Last hour</h2><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
-<section class="glass panel" style="margin-bottom:22px"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
-<section class="glass panel" style="margin-bottom:22px"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
-<section class="glass panel" style="margin-bottom:22px"><h2>Top countries</h2><div id="countries"><div class="empty">loading…</div></div></section>
-<section class="glass panel" style="margin-bottom:22px"><h2>Recent incidents</h2><div id="incidents"><div class="empty">loading…</div></div></section>
-<section class="glass panel"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
+<div class="panels">
+<section class="glass panel wide"><h2>Last hour</h2><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
+<section class="glass panel"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
+<section class="glass panel"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
+<section class="glass panel"><h2>Top countries</h2><div id="countries"><div class="empty">loading…</div></div></section>
+<section class="glass panel"><h2>Recent incidents</h2><div id="incidents"><div class="empty">loading…</div></div></section>
+<section class="glass panel wide"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
+</div>
 <footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
 </div>
 <script>
