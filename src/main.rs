@@ -708,7 +708,8 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         match result {
             Ok(Ok(resp)) => {
                 let status = resp.status();
-                if status.is_server_error() {
+                // 503 = platform maintenance (sengaja off), bukan error.
+                if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
                     b.status_5xx.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(len) = resp
