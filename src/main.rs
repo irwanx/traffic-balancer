@@ -176,6 +176,24 @@ impl Backend {
     }
 }
 
+
+// Guard RAII: inflight selalu dikurangi saat guard drop, termasuk saat
+// future handler dibatalkan (client disconnect / timeout di sisi customer)
+// selagi menunggu upstream. Tanpa ini fetch_sub di bawah await tidak
+// pernah jalan dan inflight bocor permanen, merusak routing least-inflight.
+struct InflightGuard<'a>(&'a AtomicUsize);
+impl<'a> InflightGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        InflightGuard(counter)
+    }
+}
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct SlowEntry {
     at: u64,
     method: String,
@@ -1232,13 +1250,12 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         *out.uri_mut() = uri;
         *out.headers_mut() = headers.clone();
 
-        b.inflight.fetch_add(1, Ordering::Relaxed);
+        let _inflight_guard = InflightGuard::new(&b.inflight);
         b.requests.fetch_add(1, Ordering::Relaxed);
         b.bytes_in.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let t = Instant::now();
         let result = timeout(REQUEST_TIMEOUT, state.client.request(out)).await;
         let ms = t.elapsed().as_millis() as u64;
-        b.inflight.fetch_sub(1, Ordering::Relaxed);
         b.record_latency(ms);
 
         match result {
