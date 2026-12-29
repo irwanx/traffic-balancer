@@ -41,7 +41,14 @@ const DEFAULT_BACKENDS: &[&str] = &[
 ];
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+fn health_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("HEALTH_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(6),
+    )
+}
+fn health_fails() -> usize {
+    std::env::var("HEALTH_FAILS").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+}
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 10 * 1024 * 1024;
 const SLOW_MS: u64 = 2000;
@@ -364,7 +371,7 @@ async fn check_one(state: Arc<State>, idx: usize) {
         Err(_) => return,
     };
     let req = Request::get(uri).body(Full::new(Bytes::new())).unwrap();
-    let result = timeout(HEALTH_TIMEOUT, state.client.request(req)).await;
+    let result = timeout(health_timeout(), state.client.request(req)).await;
     let b = &state.backends[idx];
     match result {
         Ok(Ok(resp)) if !resp.status().is_server_error() => {
@@ -378,7 +385,7 @@ async fn check_one(state: Arc<State>, idx: usize) {
         }
         _ => {
             let streak = b.fail_streak.fetch_add(1, Ordering::Relaxed) + 1;
-            if streak >= 2 {
+            if streak >= health_fails() {
                 b.set_state(false, false, "health check failed");
             }
         }
