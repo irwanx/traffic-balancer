@@ -286,7 +286,7 @@ async fn check_one(state: Arc<State>, idx: usize) {
         _ => {
             let streak = b.fail_streak.fetch_add(1, Ordering::Relaxed) + 1;
             if streak >= 2 {
-                b.set_state(false, false, "healthz gagal");
+                b.set_state(false, false, "health check failed");
             }
         }
     }
@@ -337,7 +337,7 @@ async fn proxy_ws(mut req: Request<Incoming>, state: Arc<State>) -> Response<Bod
     let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
     let uri: Uri = match pq.parse() {
         Ok(u) => u,
-        Err(_) => return text(StatusCode::BAD_REQUEST, "text/plain", "URI tidak valid"),
+        Err(_) => return text(StatusCode::BAD_REQUEST, "text/plain", "invalid URI"),
     };
 
     for idx in state.pick_order(true) {
@@ -381,7 +381,7 @@ async fn proxy_ws(mut req: Request<Incoming>, state: Arc<State>) -> Response<Bod
         }
         return resp.map(|b| b.boxed_unsync());
     }
-    text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "semua backend tidak bisa dihubungi")
+    text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "all backends unreachable")
 }
 
 // ---------- monitoring ----------
@@ -626,7 +626,7 @@ async function refresh(){
    (b.state!=='up'&&b.last_error?'<div class="err">'+b.last_error+'</div>':'')+
    '</article>';
   }).join('');
-  document.getElementById('slow').innerHTML=s.slow.length?s.slow.map(function(e){
+  document.getElementById('slow').innerHTML=s.slow.length?s.slow.slice(0,5).map(function(e){
    return '<div class="slow-row"><time>'+new Date(e.at*1000).toLocaleTimeString('en-US')+'</time><b>'+e.method+'</b><span class="path">'+e.path+'</span><span style="color:var(--dim)">→ '+e.backend+' · '+e.status+'</span><span class="ms">'+fmt(e.ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No slow requests yet. Nice.</div>';
  }catch(e){
@@ -644,7 +644,7 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
             return Ok(if state.healthy_count() > 0 {
                 text(StatusCode::OK, "text/plain", "ok")
             } else {
-                text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "tidak ada backend yang hidup")
+                text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "no healthy backends")
             });
         }
         "/__status" => {
@@ -670,9 +670,9 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         Ok(c) => c.to_bytes(),
         Err(e) => {
             return Ok(if e.downcast_ref::<LengthLimitError>().is_some() {
-                text(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "body request terlalu besar (maks 10 MB)")
+                text(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "request body too large (max 10 MB)")
             } else {
-                text(StatusCode::BAD_REQUEST, "text/plain", "gagal membaca body request")
+                text(StatusCode::BAD_REQUEST, "text/plain", "failed to read request body")
             });
         }
     };
@@ -688,7 +688,7 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         let b = &state.backends[idx];
         let uri: Uri = match format!("http://{}{}", b.addr, pq).parse() {
             Ok(u) => u,
-            Err(_) => return Ok(text(StatusCode::BAD_REQUEST, "text/plain", "URI tidak valid")),
+            Err(_) => return Ok(text(StatusCode::BAD_REQUEST, "text/plain", "invalid URI")),
         };
 
         let mut out = Request::new(Full::new(bytes.clone()));
@@ -735,21 +735,21 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
                 b.errors.fetch_add(1, Ordering::Relaxed);
                 state.total_errors.fetch_add(1, Ordering::Relaxed);
                 b.set_state(false, false, &e.to_string());
-                eprintln!("[gagal] {} {} -> {}: {}", parts.method, pq, b.addr, e);
+                eprintln!("[failed] {} {} -> {}: {}", parts.method, pq, b.addr, e);
                 if e.is_connect() || idempotent {
                     continue;
                 }
                 return Ok(text(
                     StatusCode::BAD_GATEWAY,
                     "text/plain",
-                    format!("backend {} gagal di tengah request (tidak di-retry)", b.addr),
+                    format!("Server {} failed mid-request (not retried)", idx + 1),
                 ));
             }
             Err(_) => {
                 b.errors.fetch_add(1, Ordering::Relaxed);
                 b.timeouts.fetch_add(1, Ordering::Relaxed);
                 state.total_errors.fetch_add(1, Ordering::Relaxed);
-                b.set_state(false, false, "request timeout");
+                b.set_state(false, false, "request timed out");
                 eprintln!("[timeout] {} {} -> {}", parts.method, pq, b.addr);
                 if idempotent {
                     continue;
@@ -757,13 +757,13 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
                 return Ok(text(
                     StatusCode::GATEWAY_TIMEOUT,
                     "text/plain",
-                    format!("backend {} timeout (tidak di-retry)", b.addr),
+                    format!("Server {} timed out (not retried)", idx + 1),
                 ));
             }
         }
     }
 
-    Ok(text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "semua backend tidak bisa dihubungi"))
+    Ok(text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "all backends unreachable"))
 }
 
 #[tokio::main]
@@ -804,9 +804,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(&listen).await?;
     println!(
-        "traffic-balancer v2 di http://{} -> {:?} ({} hidup)",
+        "traffic-balancer v2 listening on {} ({} healthy backends)",
         listen,
-        state.backends.iter().map(|b| b.addr.as_str()).collect::<Vec<_>>(),
         state.healthy_count()
     );
 
