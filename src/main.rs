@@ -1,7 +1,22 @@
+// traffic-balancer v2 — load balancer + monitoring untuk api-drama (8 clone Node).
+//
+// Routing: least-inflight + EWMA latency (bukan round-robin buta).
+// Health: cek /healthz tiap 5 detik; event loop lag > 1000ms = degraded
+// (tetap dapat trafik, tapi dipenalti skor), gagal 2x beruntun = down.
+// Monitoring:
+//   GET /__status    JSON lengkap (backend, server, mysql/redis, slow log)
+//   GET /__dashboard halaman HTML auto-refresh (localhost/tunnel saja)
+//   GET /__metrics   format Prometheus
+//   GET /health      ok selama ada backend hidup
+//
+// Env: LISTEN_ADDR (default 127.0.0.1:8888), BACKENDS (koma, host:port),
+//      HEALTH_INTERVAL_SECS (5), LAG_DEGRADED_MS (1000)
+
+use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -12,72 +27,158 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::{interval_at, timeout, Instant};
+use tokio::time::{interval_at, timeout};
 
-const LISTEN_ADDR: &str = "127.0.0.1:8888"; // ganti 0.0.0.0 kalau mau diakses dari luar mesin
-// Daftar backend bawaan (hardcode), format host:port. Bisa ditimpa lewat env BACKENDS (dipisah koma), mis.
-// BACKENDS=127.0.0.1:8081,10.0.0.2:8080 ; kalau env tidak diisi, daftar di bawah yang dipakai.
 const DEFAULT_BACKENDS: &[&str] = &[
-    "127.0.0.1:8080",
-    "127.0.0.1:8082",
-    "127.0.0.1:8086",
-    "127.0.0.1:8087",
-    "127.0.0.1:8089",
-    "127.0.0.1:8090",
+    "127.0.0.1:8080", // api
+    "127.0.0.1:8082", // api2
+    "127.0.0.1:8083", // api3
+    "127.0.0.1:8085", // api4
+    "127.0.0.1:8086", // api5
+    "127.0.0.1:8087", // api6
+    "127.0.0.1:8089", // api7
+    "127.0.0.1:8090", // api8
 ];
 
-const HEALTH_PATH: &str = "/health";
-const CHECK_INTERVAL: Duration = Duration::from_secs(30);
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30); // sampai header respons backend diterima
-const MAX_BODY: usize = 10 * 1024 * 1024; // body request di-buffer supaya bisa di-retry
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BODY: usize = 10 * 1024 * 1024;
+const SLOW_MS: u64 = 2000;
+const HIST_BUCKETS: [u64; 8] = [10, 50, 100, 250, 500, 1000, 2500, 5000];
 
 const HOP_HEADERS: [&str; 7] = [
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
+    "connection", "keep-alive", "proxy-connection", "te", "trailer",
+    "transfer-encoding", "upgrade",
 ];
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 struct Backend {
     addr: String,
     healthy: AtomicBool,
+    degraded: AtomicBool,
+    fail_streak: AtomicUsize,
+    inflight: AtomicUsize,
+    requests: AtomicU64,
+    errors: AtomicU64,
+    timeouts: AtomicU64,
+    status_5xx: AtomicU64,
+    bytes_in: AtomicU64,
+    bytes_out: AtomicU64,
+    ewma_ms: AtomicU64,
+    lag_ms: AtomicU64,
+    hist: [AtomicU64; 9],
+    transitions: AtomicU64,
+    state_since: AtomicU64,
+    last_error: Mutex<String>,
+}
+
+impl Backend {
+    fn new(addr: String) -> Self {
+        Backend {
+            addr,
+            healthy: AtomicBool::new(true),
+            degraded: AtomicBool::new(false),
+            fail_streak: AtomicUsize::new(0),
+            inflight: AtomicUsize::new(0),
+            requests: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            status_5xx: AtomicU64::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            ewma_ms: AtomicU64::new(10),
+            lag_ms: AtomicU64::new(0),
+            hist: Default::default(),
+            transitions: AtomicU64::new(0),
+            state_since: AtomicU64::new(now_unix()),
+            last_error: Mutex::new(String::new()),
+        }
+    }
+
+    fn set_state(&self, healthy: bool, degraded: bool, err: &str) {
+        let was_h = self.healthy.swap(healthy, Ordering::Relaxed);
+        let was_d = self.degraded.swap(degraded, Ordering::Relaxed);
+        if was_h != healthy || was_d != degraded {
+            self.transitions.fetch_add(1, Ordering::Relaxed);
+            self.state_since.store(now_unix(), Ordering::Relaxed);
+            println!(
+                "[health] {} -> {}",
+                self.addr,
+                if !healthy { "DOWN" } else if degraded { "DEGRADED" } else { "UP" }
+            );
+        }
+        if !err.is_empty() {
+            if let Ok(mut e) = self.last_error.lock() {
+                *e = err.chars().take(200).collect();
+            }
+        }
+    }
+
+    fn record_latency(&self, ms: u64) {
+        // EWMA alpha 0.2
+        loop {
+            let cur = self.ewma_ms.load(Ordering::Relaxed);
+            let next = (cur * 4 + ms) / 5;
+            if self
+                .ewma_ms
+                .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        let idx = HIST_BUCKETS.iter().position(|&b| ms <= b).unwrap_or(8);
+        self.hist[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn score(&self) -> u64 {
+        let mut s = self.inflight.load(Ordering::Relaxed) as u64 * 1000
+            + self.ewma_ms.load(Ordering::Relaxed);
+        if self.degraded.load(Ordering::Relaxed) {
+            s += 5000;
+        }
+        s
+    }
+}
+
+struct SlowEntry {
+    at: u64,
+    method: String,
+    path: String,
+    backend: String,
+    ms: u64,
+    status: u16,
 }
 
 struct State {
     backends: Vec<Backend>,
     counter: AtomicUsize,
     client: Client<HttpConnector, Full<Bytes>>,
+    started: Instant,
+    total_requests: AtomicU64,
+    total_errors: AtomicU64,
+    slow: Mutex<VecDeque<SlowEntry>>,
+    svc_latency_ms: Mutex<(i64, i64)>, // (mysql, redis) -1 = mati
+    lag_degraded_ms: u64,
 }
 
 impl State {
-    fn set_health(&self, idx: usize, ok: bool) {
-        let b = &self.backends[idx];
-        if b.healthy.swap(ok, Ordering::Relaxed) != ok {
-            println!(
-                "[health] backend {} {}",
-                b.addr,
-                if ok { "HIDUP kembali" } else { "MATI" }
-            );
-        }
+    fn healthy_count(&self) -> usize {
+        self.backends.iter().filter(|b| b.healthy.load(Ordering::Relaxed)).count()
     }
 
-    // Urutan percobaan: round-robin hanya di antara server sehat.
-    // Kalau `sticky` diisi (socket.io / chat), backend dipilih konsisten dari hash klien
-    // supaya handshake polling -> websocket selalu mendarat di server yang sama.
-    // Kalau semua ditandai mati, coba semuanya sebagai upaya terakhir
-    // supaya pemulihan tidak harus menunggu cek 30 detik berikutnya.
-    fn pick_order(&self, sticky: Option<u64>) -> Vec<usize> {
-        if let Some(k) = sticky {
-            let n = self.backends.len();
-            let pref = (k as usize) % n;
-            let rotated: Vec<usize> = (0..n).map(|j| (pref + j) % n).collect();
+    // Urutan percobaan: backend sehat diurutkan skor terendah dulu.
+    // Sticky (socket.io/chat): konsisten ke index 0, geser kalau mati.
+    fn pick_order(&self, sticky: bool) -> Vec<usize> {
+        let n = self.backends.len();
+        if sticky {
+            let rotated: Vec<usize> = (0..n).collect();
             let healthy: Vec<usize> = rotated
                 .iter()
                 .copied()
@@ -85,21 +186,54 @@ impl State {
                 .collect();
             return if healthy.is_empty() { rotated } else { healthy };
         }
-        let mut pool: Vec<usize> = (0..self.backends.len())
+        let mut pool: Vec<usize> = (0..n)
             .filter(|&i| self.backends[i].healthy.load(Ordering::Relaxed))
             .collect();
         if pool.is_empty() {
-            pool = (0..self.backends.len()).collect();
+            pool = (0..n).collect();
         }
-        let start = self.counter.fetch_add(1, Ordering::Relaxed) % pool.len();
-        (0..pool.len()).map(|k| pool[(start + k) % pool.len()]).collect()
+        // Power-of-two-choices: ambil 2 kandidat acak, pilih skor lebih
+        // rendah. Nyebar merata, tapi tetap menghindari yang lagi berat.
+        // Sisa pool diurutkan skor untuk failover.
+        let seed = self.counter.fetch_add(1, Ordering::Relaxed) as u64
+            ^ (now_unix() << 21)
+            ^ (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0));
+        let mut x = seed | 1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        pool.sort_by_key(|&i| self.backends[i].score());
+        if pool.len() > 2 {
+            let a = (rnd() as usize) % pool.len();
+            let mut b = (rnd() as usize) % pool.len();
+            if b == a {
+                b = (b + 1) % pool.len();
+            }
+            let (first, second) = if self.backends[pool[a]].score() <= self.backends[pool[b]].score() {
+                (pool[a], pool[b])
+            } else {
+                (pool[b], pool[a])
+            };
+            pool.retain(|&i| i != first && i != second);
+            pool.insert(0, second);
+            pool.insert(0, first);
+        }
+        pool
     }
 
-    fn healthy_count(&self) -> usize {
-        self.backends
-            .iter()
-            .filter(|b| b.healthy.load(Ordering::Relaxed))
-            .count()
+    fn log_slow(&self, e: SlowEntry) {
+        if let Ok(mut q) = self.slow.lock() {
+            if q.len() >= 50 {
+                q.pop_front();
+            }
+            q.push_back(e);
+        }
     }
 }
 
@@ -115,62 +249,74 @@ fn load_backends() -> Vec<String> {
         eprintln!("BACKENDS kosong");
         std::process::exit(1);
     }
-    for a in &list {
-        if a.starts_with("https://") {
-            eprintln!("BACKENDS: '{}' memakai https, belum didukung (hanya http host:port)", a);
-            std::process::exit(1);
-        }
-        let valid = format!("http://{}/", a)
-            .parse::<Uri>()
-            .map(|u| u.authority().is_some() && u.path() == "/")
-            .unwrap_or(false);
-        if !valid {
-            eprintln!("BACKENDS: '{}' bukan format host:port yang valid", a);
-            std::process::exit(1);
-        }
-    }
     list
 }
 
-fn text(status: StatusCode, msg: impl Into<String>) -> Response<Body> {
-    let body = Full::new(Bytes::from(msg.into()))
-        .map_err(|e| match e {})
-        .boxed_unsync();
-    Response::builder()
-        .status(status)
-        .header("content-type", "text/plain; charset=utf-8")
-        .body(body)
-        .unwrap()
+fn text(status: StatusCode, ct: &str, msg: impl Into<String>) -> Response<Body> {
+    let body = Full::new(Bytes::from(msg.into())).map_err(|e| match e {}).boxed_unsync();
+    Response::builder().status(status).header("content-type", ct).body(body).unwrap()
+}
+
+fn parse_lag(body: &str) -> Option<u64> {
+    let key = "\"event_loop_max_lag_ms\":";
+    let pos = body.find(key)? + key.len();
+    let num: String = body[pos..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    num.parse().ok()
 }
 
 async fn check_one(state: Arc<State>, idx: usize) {
-    let uri: Uri = match format!("http://{}{}", state.backends[idx].addr, HEALTH_PATH).parse() {
+    let addr = state.backends[idx].addr.clone();
+    let uri: Uri = match format!("http://{}/healthz", addr).parse() {
         Ok(u) => u,
         Err(_) => return,
     };
     let req = Request::get(uri).body(Full::new(Bytes::new())).unwrap();
-    // Hidup = server menjawab dengan status < 500 (404 berarti server hidup tapi belum punya /health)
-    let ok = match timeout(HEALTH_TIMEOUT, state.client.request(req)).await {
-        Ok(Ok(resp)) => !resp.status().is_server_error(),
-        _ => false,
-    };
-    state.set_health(idx, ok);
-}
-
-async fn check_all(state: &Arc<State>) {
-    let handles: Vec<_> = (0..state.backends.len())
-        .map(|i| tokio::spawn(check_one(state.clone(), i)))
-        .collect();
-    for h in handles {
-        let _ = h.await;
+    let result = timeout(HEALTH_TIMEOUT, state.client.request(req)).await;
+    let b = &state.backends[idx];
+    match result {
+        Ok(Ok(resp)) if !resp.status().is_server_error() => {
+            let body = resp.into_body().collect().await
+                .map(|c| String::from_utf8_lossy(&c.to_bytes()).to_string())
+                .unwrap_or_default();
+            let lag = parse_lag(&body).unwrap_or(0);
+            b.lag_ms.store(lag, Ordering::Relaxed);
+            b.fail_streak.store(0, Ordering::Relaxed);
+            b.set_state(true, lag > state.lag_degraded_ms, "");
+        }
+        _ => {
+            let streak = b.fail_streak.fetch_add(1, Ordering::Relaxed) + 1;
+            if streak >= 2 {
+                b.set_state(false, false, "healthz gagal");
+            }
+        }
     }
 }
 
-async fn health_loop(state: Arc<State>) {
-    let mut tick = interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL);
+async fn tcp_latency(addr: &str) -> i64 {
+    let t = Instant::now();
+    match timeout(Duration::from_secs(2), TcpStream::connect(addr)).await {
+        Ok(Ok(_)) => t.elapsed().as_millis() as i64,
+        _ => -1,
+    }
+}
+
+async fn health_loop(state: Arc<State>, interval_secs: u64) {
+    let mut tick = interval_at(
+        tokio::time::Instant::now(),
+        Duration::from_secs(interval_secs),
+    );
     loop {
         tick.tick().await;
-        check_all(&state).await;
+        let handles: Vec<_> = (0..state.backends.len())
+            .map(|i| tokio::spawn(check_one(state.clone(), i)))
+            .collect();
+        for h in handles {
+            let _ = h.await;
+        }
+        let (my, rd) = tokio::join!(tcp_latency("127.0.0.1:3306"), tcp_latency("127.0.0.1:6379"));
+        if let Ok(mut s) = state.svc_latency_ms.lock() {
+            *s = (my, rd);
+        }
     }
 }
 
@@ -185,37 +331,26 @@ fn is_ws_upgrade(h: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-// Semua trafik socket.io dan /docs/chat dikunci ke satu backend (index 0 dari daftar,
-// geser otomatis ke backend hidup berikutnya kalau mati). Alasannya state socket ada
-// di memori per instance (mis. _onlineUsers di server.js, room support chat).
-const SOCKET_PIN: u64 = 0;
-
-// Proxy WebSocket: teruskan handshake Upgrade ke backend, lalu salin byte dua arah.
-async fn proxy_ws(mut req: Request<Incoming>, state: Arc<State>, key: u64) -> Response<Body> {
+async fn proxy_ws(mut req: Request<Incoming>, state: Arc<State>) -> Response<Body> {
     let on_client = hyper::upgrade::on(&mut req);
     let (parts, _) = req.into_parts();
     let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
     let uri: Uri = match pq.parse() {
         Ok(u) => u,
-        Err(_) => return text(StatusCode::BAD_REQUEST, "URI tidak valid"),
+        Err(_) => return text(StatusCode::BAD_REQUEST, "text/plain", "URI tidak valid"),
     };
 
-    for idx in state.pick_order(Some(key)) {
+    for idx in state.pick_order(true) {
         let addr = state.backends[idx].addr.clone();
         let stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
-            _ => {
-                state.set_health(idx, false);
-                continue;
-            }
+            _ => continue,
         };
-        let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
-            Ok(x) => x,
-            Err(_) => {
-                state.set_health(idx, false);
-                continue;
-            }
-        };
+        let (mut sender, conn) =
+            match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+                Ok(x) => x,
+                Err(_) => continue,
+            };
         tokio::spawn(async move {
             let _ = conn.with_upgrades().await;
         });
@@ -223,19 +358,15 @@ async fn proxy_ws(mut req: Request<Incoming>, state: Arc<State>, key: u64) -> Re
         let mut out = Request::new(Empty::<Bytes>::new());
         *out.method_mut() = parts.method.clone();
         *out.uri_mut() = uri.clone();
-        *out.headers_mut() = parts.headers.clone(); // header Upgrade/Connection/Sec-WebSocket-* dipertahankan
+        *out.headers_mut() = parts.headers.clone();
 
         let mut resp = match timeout(REQUEST_TIMEOUT, sender.send_request(out)).await {
             Ok(Ok(r)) => r,
-            _ => {
-                state.set_health(idx, false);
-                eprintln!("[gagal-ws] {} -> {}", pq, addr);
-                continue;
-            }
+            _ => continue,
         };
-        println!("WS {} -> {} ({})", pq, addr, resp.status().as_u16());
 
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+            state.backends[idx].requests.fetch_add(1, Ordering::Relaxed);
             let on_backend = hyper::upgrade::on(&mut resp);
             tokio::spawn(async move {
                 if let (Ok(c), Ok(b)) = (on_client.await, on_backend.await) {
@@ -250,47 +381,283 @@ async fn proxy_ws(mut req: Request<Incoming>, state: Arc<State>, key: u64) -> Re
         }
         return resp.map(|b| b.boxed_unsync());
     }
-    text(StatusCode::SERVICE_UNAVAILABLE, "semua backend tidak bisa dihubungi")
+    text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "semua backend tidak bisa dihubungi")
 }
 
+// ---------- monitoring ----------
+
+fn read_proc(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn server_json() -> String {
+    let load = read_proc("/proc/loadavg");
+    let mut it = load.split_whitespace();
+    let (l1, l5, l15) = (
+        it.next().unwrap_or("0"),
+        it.next().unwrap_or("0"),
+        it.next().unwrap_or("0"),
+    );
+    let mem = read_proc("/proc/meminfo");
+    let get_kb = |key: &str| -> u64 {
+        for line in mem.lines() {
+            if line.starts_with(key) {
+                return line.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
+        }
+        0
+    };
+    let total_mb = get_kb("MemTotal:") / 1024;
+    let avail_mb = get_kb("MemAvailable:") / 1024;
+    let swap_total_mb = get_kb("SwapTotal:") / 1024;
+    let swap_free_mb = get_kb("SwapFree:") / 1024;
+    let uptime_s: u64 = read_proc("/proc/uptime")
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .unwrap_or(0);
+    let cpus = read_proc("/proc/cpuinfo").matches("processor").count();
+    format!(
+        "{{\"load\":[{},{},{}],\"cpus\":{},\"mem_total_mb\":{},\"mem_avail_mb\":{},\"swap_total_mb\":{},\"swap_used_mb\":{},\"uptime_s\":{}}}",
+        l1, l5, l15, cpus, total_mb, avail_mb, swap_total_mb,
+        swap_total_mb.saturating_sub(swap_free_mb), uptime_s
+    )
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ")
+}
+
+fn status_json(state: &State) -> String {
+    let mut out = String::from("{");
+    out.push_str(&format!(
+        "\"balancer_uptime_s\":{},\"total_requests\":{},\"total_errors\":{},\"healthy\":{},\"backends\":[",
+        state.started.elapsed().as_secs(),
+        state.total_requests.load(Ordering::Relaxed),
+        state.total_errors.load(Ordering::Relaxed),
+        state.healthy_count()
+    ));
+    for (i, b) in state.backends.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let hist: Vec<String> = b.hist.iter().map(|h| h.load(Ordering::Relaxed).to_string()).collect();
+        let err = b.last_error.lock().map(|e| e.clone()).unwrap_or_default();
+        out.push_str(&format!(
+            "{{\"label\":\"Server {}\",\"state\":\"{}\",\"inflight\":{},\"requests\":{},\"errors\":{},\"timeouts\":{},\"status_5xx\":{},\"ewma_ms\":{},\"lag_ms\":{},\"bytes_in\":{},\"bytes_out\":{},\"transitions\":{},\"state_since\":{},\"hist\":[{}],\"last_error\":\"{}\"}}",
+            i + 1,
+            if !b.healthy.load(Ordering::Relaxed) {
+                "down"
+            } else if b.degraded.load(Ordering::Relaxed) {
+                "degraded"
+            } else {
+                "up"
+            },
+            b.inflight.load(Ordering::Relaxed),
+            b.requests.load(Ordering::Relaxed),
+            b.errors.load(Ordering::Relaxed),
+            b.timeouts.load(Ordering::Relaxed),
+            b.status_5xx.load(Ordering::Relaxed),
+            b.ewma_ms.load(Ordering::Relaxed),
+            b.lag_ms.load(Ordering::Relaxed),
+            b.bytes_in.load(Ordering::Relaxed),
+            b.bytes_out.load(Ordering::Relaxed),
+            b.transitions.load(Ordering::Relaxed),
+            b.state_since.load(Ordering::Relaxed),
+            hist.join(","),
+            json_escape(&err)
+        ));
+    }
+    out.push_str("],\"server\":");
+    out.push_str(&server_json());
+    let (my, rd) = state.svc_latency_ms.lock().map(|s| *s).unwrap_or((-1, -1));
+    out.push_str(&format!(",\"database_tcp_ms\":{},\"cache_tcp_ms\":{}", my, rd));
+    out.push_str(",\"slow\":[");
+    if let Ok(q) = state.slow.lock() {
+        for (i, e) in q.iter().rev().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"at\":{},\"method\":\"{}\",\"path\":\"{}\",\"backend\":\"{}\",\"ms\":{},\"status\":{}}}",
+                e.at, e.method, json_escape(&e.path),
+                state.backends.iter().position(|b| b.addr == e.backend).map(|i| format!("Server {}", i + 1)).unwrap_or_else(|| "Server ?".to_string()),
+                e.ms, e.status
+            ));
+        }
+    }
+    out.push_str("]}");
+    out
+}
+
+fn metrics_text(state: &State) -> String {
+    let mut out = String::new();
+    for (i, b) in state.backends.iter().enumerate() {
+        let a = format!("Server {}", i + 1);
+        out.push_str(&format!(
+            "balancer_backend_up{{backend=\"{}\"}} {}\nbalancer_backend_inflight{{backend=\"{}\"}} {}\nbalancer_backend_requests_total{{backend=\"{}\"}} {}\nbalancer_backend_errors_total{{backend=\"{}\"}} {}\nbalancer_backend_timeouts_total{{backend=\"{}\"}} {}\nbalancer_backend_ewma_ms{{backend=\"{}\"}} {}\nbalancer_backend_lag_ms{{backend=\"{}\"}} {}\n",
+            a, b.healthy.load(Ordering::Relaxed) as u8,
+            a, b.inflight.load(Ordering::Relaxed),
+            a, b.requests.load(Ordering::Relaxed),
+            a, b.errors.load(Ordering::Relaxed),
+            a, b.timeouts.load(Ordering::Relaxed),
+            a, b.ewma_ms.load(Ordering::Relaxed),
+            a, b.lag_ms.load(Ordering::Relaxed),
+        ));
+    }
+    out
+}
+
+const DASHBOARD: &str = r##"<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Traffic Balancer</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--txt:#f4f6fb;--dim:rgba(244,246,251,.55);--glass:rgba(255,255,255,.07);--stroke:rgba(255,255,255,.14);--up:#34d399;--deg:#fbbf24;--down:#fb7185}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,system-ui,sans-serif;color:var(--txt);min-height:100vh;background:#0a0e1a;overflow-x:hidden}
+.bg{position:fixed;inset:0;z-index:-1;background:radial-gradient(900px 600px at 15% -10%,#1d3a8a55,transparent 60%),radial-gradient(800px 550px at 90% 0%,#6d28d955,transparent 60%),radial-gradient(700px 700px at 50% 115%,#0e749055,transparent 60%),#0a0e1a}
+.blob{position:fixed;border-radius:50%;filter:blur(90px);opacity:.5;z-index:-1}
+.b1{width:420px;height:420px;background:#2563eb;top:-140px;left:-100px}
+.b2{width:360px;height:360px;background:#7c3aed;top:10%;right:-120px}
+.b3{width:300px;height:300px;background:#0891b2;bottom:-120px;left:38%}
+.wrap{max-width:1180px;margin:0 auto;padding:36px 22px 48px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:26px;flex-wrap:wrap}
+h1{font-size:26px;font-weight:650;letter-spacing:-.02em}
+h1 span{background:linear-gradient(90deg,#93c5fd,#c4b5fd,#67e8f9);-webkit-background-clip:text;background-clip:text;color:transparent}
+.sub{color:var(--dim);font-size:13px;margin-top:4px}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;background:var(--glass);border:1px solid var(--stroke);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);font-size:13px;color:var(--dim)}
+.pulse{width:8px;height:8px;border-radius:50%;background:var(--up);box-shadow:0 0 0 0 rgba(52,211,153,.6);animation:p 2s infinite}
+@keyframes p{70%{box-shadow:0 0 0 8px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:22px}
+.glass{background:var(--glass);border:1px solid var(--stroke);border-radius:20px;backdrop-filter:blur(18px) saturate(150%);-webkit-backdrop-filter:blur(18px) saturate(150%);box-shadow:0 12px 40px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.12)}
+.stat{padding:18px 20px}
+.stat .label{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+.stat .value{font-size:30px;font-weight:650;letter-spacing:-.02em;margin-top:6px}
+.stat .note{font-size:12px;color:var(--dim);margin-top:3px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(262px,1fr));gap:14px;margin-bottom:22px}
+.backend{padding:18px 20px;transition:transform .25s ease,border-color .25s ease}
+.backend:hover{transform:translateY(-3px);border-color:rgba(255,255,255,.28)}
+.bhead{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+.addr{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;font-weight:600}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;padding:4px 10px;border-radius:999px;border:1px solid}
+.badge i{width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 8px currentColor}
+.badge.up{color:var(--up);border-color:rgba(52,211,153,.4);background:rgba(52,211,153,.1)}
+.badge.degraded{color:var(--deg);border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.1)}
+.badge.down{color:var(--down);border-color:rgba(251,113,133,.4);background:rgba(251,113,133,.1)}
+.rows{display:grid;grid-template-columns:1fr 1fr;gap:9px 14px;font-size:13px}
+.rows div{display:flex;justify-content:space-between;gap:8px}
+.rows span{color:var(--dim)}
+.rows b{font-weight:600;font-variant-numeric:tabular-nums}
+.bar{height:5px;border-radius:99px;background:rgba(255,255,255,.1);margin-top:14px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#38bdf8,#818cf8,#e879f9);transition:width .6s ease}
+.barlabel{display:flex;justify-content:space-between;font-size:11px;color:var(--dim);margin-top:6px}
+.err{margin-top:12px;font-size:12px;color:var(--down);word-break:break-word}
+.panel{padding:20px 22px}
+.panel h2{font-size:14px;font-weight:650;letter-spacing:.02em;margin-bottom:12px}
+.slow-row{display:flex;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid rgba(255,255,255,.07);font-size:13px;flex-wrap:wrap}
+.slow-row:first-of-type{border-top:none}
+.slow-row time{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+.slow-row .path{font-family:ui-monospace,Menlo,monospace;color:#bfdbfe;word-break:break-all}
+.slow-row .ms{margin-left:auto;font-weight:650;color:var(--deg);font-variant-numeric:tabular-nums}
+.empty{color:var(--dim);font-size:13px}
+footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
+@media(max-width:560px){.wrap{padding:24px 14px 36px}h1{font-size:22px}.stat .value{font-size:24px}}
+</style></head>
+<body>
+<div class="bg"></div><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div>
+<div class="wrap">
+<header>
+  <div><h1>Traffic <span>Balancer</span></h1><div class="sub" id="uptime">loading…</div></div>
+  <div class="pill"><span class="pulse"></span><span id="live">live · refreshes every 3s</span></div>
+</header>
+<section class="stats" id="stats"></section>
+<section class="grid" id="backends"></section>
+<section class="glass panel"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
+<footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
+</div>
+<script>
+function fmt(n){return n.toLocaleString('en-US')}
+function mb(n){return n>=1024?(n/1024).toFixed(1)+' GB':n+' MB'}
+function dur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+(h?h+'h ':'')+m+'m'}
+function stat(label,value,note){return '<div class="glass stat"><div class="label">'+label+'</div><div class="value">'+value+'</div><div class="note">'+note+'</div></div>'}
+async function refresh(){
+ try{
+  var s=await (await fetch('/__status')).json();
+  var sv=s.server;
+  document.getElementById('uptime').textContent='balancer uptime '+dur(s.balancer_uptime_s)+' · server uptime '+dur(sv.uptime_s);
+  document.getElementById('stats').innerHTML=
+   stat('Healthy backends',s.healthy+'<span style="color:var(--dim);font-size:18px"> / '+s.backends.length+'</span>',s.healthy===s.backends.length?'all normal':'some need attention')+
+   stat('Total requests',fmt(s.total_requests),'errors '+fmt(s.total_errors))+
+   stat('Load',sv.load[0].toFixed(2),sv.load.join(' / ')+' · '+sv.cpus+' CPU')+
+   stat('Free RAM',mb(sv.mem_avail_mb),'of '+mb(sv.mem_total_mb)+' · swap '+mb(sv.swap_used_mb))+
+   stat('Database / Cache',(s.database_tcp_ms<0?'—':s.database_tcp_ms+'ms')+' <span style="color:var(--dim);font-size:18px">/</span> '+(s.cache_tcp_ms<0?'—':s.cache_tcp_ms+'ms'),'TCP latency');
+  document.getElementById('backends').innerHTML=s.backends.map(function(b){
+   var pct=Math.min(100,Math.round(b.ewma_ms/10));
+   return '<article class="glass backend"><div class="bhead"><span class="addr">'+b.label+'</span><span class="badge '+b.state+'"><i></i>'+b.state+'</span></div>'+
+   '<div class="rows">'+
+   '<div><span>In-flight</span><b>'+b.inflight+'</b></div>'+
+   '<div><span>Requests</span><b>'+fmt(b.requests)+'</b></div>'+
+   '<div><span>Errors</span><b>'+fmt(b.errors)+'</b></div>'+
+   '<div><span>Timeouts</span><b>'+fmt(b.timeouts)+'</b></div>'+
+   '<div><span>5xx</span><b>'+fmt(b.status_5xx)+'</b></div>'+
+   '<div><span>Transitions</span><b>'+b.transitions+'</b></div>'+
+   '<div><span>Traffic in</span><b>'+mb(Math.round(b.bytes_in/1048576))+'</b></div>'+
+   '<div><span>Traffic out</span><b>'+mb(Math.round(b.bytes_out/1048576))+'</b></div>'+
+   '</div>'+
+   '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
+   '<div class="barlabel"><span>EWMA latency '+b.ewma_ms+' ms</span><span>event-loop lag '+b.lag_ms+' ms</span></div>'+
+   (b.state!=='up'&&b.last_error?'<div class="err">'+b.last_error+'</div>':'')+
+   '</article>';
+  }).join('');
+  document.getElementById('slow').innerHTML=s.slow.length?s.slow.map(function(e){
+   return '<div class="slow-row"><time>'+new Date(e.at*1000).toLocaleTimeString('en-US')+'</time><b>'+e.method+'</b><span class="path">'+e.path+'</span><span style="color:var(--dim)">→ '+e.backend+' · '+e.status+'</span><span class="ms">'+fmt(e.ms)+' ms</span></div>';
+  }).join(''):'<div class="empty">No slow requests yet. Nice.</div>';
+ }catch(e){
+  document.getElementById('live').textContent='connection to balancer failed, retrying…';
+ }
+}
+refresh();setInterval(refresh,3000);
+</script></body></html>"##;
+
+// ---------- request handling ----------
+
 async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Body>, Infallible> {
-    // Endpoint milik balancer sendiri
     match req.uri().path() {
         "/health" => {
             return Ok(if state.healthy_count() > 0 {
-                text(StatusCode::OK, "ok")
+                text(StatusCode::OK, "text/plain", "ok")
             } else {
-                text(StatusCode::SERVICE_UNAVAILABLE, "tidak ada backend yang hidup")
+                text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "tidak ada backend yang hidup")
             });
         }
         "/__status" => {
-            let mut out = String::new();
-            for b in &state.backends {
-                let s = if b.healthy.load(Ordering::Relaxed) { "up" } else { "down" };
-                out.push_str(&format!("{} {}\n", b.addr, s));
-            }
-            return Ok(text(StatusCode::OK, out));
+            return Ok(text(StatusCode::OK, "application/json", status_json(&state)));
+        }
+        "/__metrics" => {
+            return Ok(text(StatusCode::OK, "text/plain; version=0.0.4", metrics_text(&state)));
+        }
+        "/__dashboard" => {
+            return Ok(text(StatusCode::OK, "text/html; charset=utf-8", DASHBOARD));
         }
         _ => {}
     }
 
-    let sticky_key = if is_sticky_path(req.uri().path()) || is_ws_upgrade(req.headers()) {
-        Some(SOCKET_PIN)
-    } else {
-        None
-    };
+    let sticky = is_sticky_path(req.uri().path()) || is_ws_upgrade(req.headers());
     if is_ws_upgrade(req.headers()) {
-        return Ok(proxy_ws(req, state, SOCKET_PIN).await);
+        return Ok(proxy_ws(req, state).await);
     }
 
+    state.total_requests.fetch_add(1, Ordering::Relaxed);
     let (parts, body) = req.into_parts();
     let bytes = match Limited::new(body, MAX_BODY).collect().await {
         Ok(c) => c.to_bytes(),
         Err(e) => {
             return Ok(if e.downcast_ref::<LengthLimitError>().is_some() {
-                text(StatusCode::PAYLOAD_TOO_LARGE, "body request terlalu besar (maks 10 MB)")
+                text(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "body request terlalu besar (maks 10 MB)")
             } else {
-                text(StatusCode::BAD_REQUEST, "gagal membaca body request")
+                text(StatusCode::BAD_REQUEST, "text/plain", "gagal membaca body request")
             });
         }
     };
@@ -300,13 +667,13 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         headers.remove(h);
     }
     let idempotent = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
-    let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
 
-    for idx in state.pick_order(sticky_key) {
-        let addr = state.backends[idx].addr.as_str();
-        let uri: Uri = match format!("http://{}{}", addr, pq).parse() {
+    for idx in state.pick_order(sticky) {
+        let b = &state.backends[idx];
+        let uri: Uri = match format!("http://{}{}", b.addr, pq).parse() {
             Ok(u) => u,
-            Err(_) => return Ok(text(StatusCode::BAD_REQUEST, "URI tidak valid")),
+            Err(_) => return Ok(text(StatusCode::BAD_REQUEST, "text/plain", "URI tidak valid")),
         };
 
         let mut out = Request::new(Full::new(bytes.clone()));
@@ -314,63 +681,116 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         *out.uri_mut() = uri;
         *out.headers_mut() = headers.clone();
 
-        match timeout(REQUEST_TIMEOUT, state.client.request(out)).await {
+        b.inflight.fetch_add(1, Ordering::Relaxed);
+        b.requests.fetch_add(1, Ordering::Relaxed);
+        b.bytes_in.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let t = Instant::now();
+        let result = timeout(REQUEST_TIMEOUT, state.client.request(out)).await;
+        let ms = t.elapsed().as_millis() as u64;
+        b.inflight.fetch_sub(1, Ordering::Relaxed);
+        b.record_latency(ms);
+
+        match result {
             Ok(Ok(resp)) => {
-                state.set_health(idx, true);
-                println!("{} {} -> {} ({})", parts.method, pq, addr, resp.status().as_u16());
-                return Ok(resp.map(|b| b.boxed_unsync()));
+                let status = resp.status();
+                if status.is_server_error() {
+                    b.status_5xx.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(len) = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    b.bytes_out.fetch_add(len, Ordering::Relaxed);
+                }
+                if ms > SLOW_MS {
+                    state.log_slow(SlowEntry {
+                        at: now_unix(),
+                        method: parts.method.to_string(),
+                        path: pq.chars().take(120).collect(),
+                        backend: b.addr.clone(),
+                        ms,
+                        status: status.as_u16(),
+                    });
+                }
+                return Ok(resp.map(|body| body.boxed_unsync()));
             }
             Ok(Err(e)) => {
-                state.set_health(idx, false);
-                eprintln!("[gagal] {} {} -> {}: {}", parts.method, pq, addr, e);
-                // Koneksi ditolak = request belum diproses, aman di-retry untuk semua method.
+                b.errors.fetch_add(1, Ordering::Relaxed);
+                state.total_errors.fetch_add(1, Ordering::Relaxed);
+                b.set_state(false, false, &e.to_string());
+                eprintln!("[gagal] {} {} -> {}: {}", parts.method, pq, b.addr, e);
                 if e.is_connect() || idempotent {
                     continue;
                 }
                 return Ok(text(
                     StatusCode::BAD_GATEWAY,
-                    format!("backend {} gagal di tengah request (tidak di-retry)", addr),
+                    "text/plain",
+                    format!("backend {} gagal di tengah request (tidak di-retry)", b.addr),
                 ));
             }
             Err(_) => {
-                state.set_health(idx, false);
-                eprintln!("[timeout] {} {} -> {}", parts.method, pq, addr);
+                b.errors.fetch_add(1, Ordering::Relaxed);
+                b.timeouts.fetch_add(1, Ordering::Relaxed);
+                state.total_errors.fetch_add(1, Ordering::Relaxed);
+                b.set_state(false, false, "request timeout");
+                eprintln!("[timeout] {} {} -> {}", parts.method, pq, b.addr);
                 if idempotent {
                     continue;
                 }
                 return Ok(text(
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!("backend {} timeout (tidak di-retry)", addr),
+                    "text/plain",
+                    format!("backend {} timeout (tidak di-retry)", b.addr),
                 ));
             }
         }
     }
 
-    Ok(text(StatusCode::SERVICE_UNAVAILABLE, "semua backend tidak bisa dihubungi"))
+    Ok(text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "semua backend tidak bisa dihubungi"))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let listen = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:8888".to_string());
+    let interval_secs: u64 = std::env::var("HEALTH_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let lag_degraded_ms: u64 = std::env::var("LAG_DEGRADED_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
 
     let state = Arc::new(State {
-        backends: load_backends()
-            .into_iter()
-            .map(|addr| Backend { addr, healthy: AtomicBool::new(true) })
-            .collect(),
+        backends: load_backends().into_iter().map(Backend::new).collect(),
         counter: AtomicUsize::new(0),
         client: Client::builder(TokioExecutor::new()).build(connector),
+        started: Instant::now(),
+        total_requests: AtomicU64::new(0),
+        total_errors: AtomicU64::new(0),
+        slow: Mutex::new(VecDeque::new()),
+        svc_latency_ms: Mutex::new((-1, -1)),
+        lag_degraded_ms,
     });
 
-    // Cek awal sebelum menerima trafik, lalu ulangi tiap CHECK_INTERVAL
-    check_all(&state).await;
-    tokio::spawn(health_loop(state.clone()));
+    // Cek awal sebelum menerima trafik
+    let handles: Vec<_> = (0..state.backends.len())
+        .map(|i| tokio::spawn(check_one(state.clone(), i)))
+        .collect();
+    for h in handles {
+        let _ = h.await;
+    }
+    tokio::spawn(health_loop(state.clone(), interval_secs));
 
-    let listener = TcpListener::bind(LISTEN_ADDR).await?;
+    let listener = TcpListener::bind(&listen).await?;
     println!(
-        "Load balancer berjalan di http://{} -> {:?} ({} hidup)",
-        LISTEN_ADDR,
+        "traffic-balancer v2 di http://{} -> {:?} ({} hidup)",
+        listen,
         state.backends.iter().map(|b| b.addr.as_str()).collect::<Vec<_>>(),
         state.healthy_count()
     );
@@ -379,7 +799,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (stream, _) = listener.accept().await?;
         let io = TokioIo::new(stream);
         let state = state.clone();
-
         tokio::spawn(async move {
             let svc = service_fn(move |req| handle(req, state.clone()));
             if let Err(err) = http1::Builder::new().serve_connection(io, svc).with_upgrades().await {
