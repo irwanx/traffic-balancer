@@ -1009,6 +1009,7 @@ canvas.chart{width:100%;height:150px;display:block}
 .panels{columns:2;column-gap:14px}
 .panels>.panel{break-inside:avoid;margin-bottom:14px}
 .panel.wide{column-span:all}
+.panel.wide:not(:first-child){margin-top:14px}
 @media(max-width:820px){.panels{columns:1}}
 .panel h2{font-size:14px;font-weight:650;letter-spacing:.02em;margin-bottom:12px}
 .slow-row{display:flex;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid rgba(255,255,255,.07);font-size:13px;flex-wrap:wrap}
