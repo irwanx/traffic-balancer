@@ -205,6 +205,7 @@ struct State {
     svc_latency_ms: Mutex<(i64, i64)>, // (mysql, redis) -1 = mati
     lag_degraded_ms: u64,
     platforms: Mutex<HashMap<String, PlatformStat>>,
+    endpoints: Mutex<HashMap<String, PlatformStat>>,
     alerts: Mutex<AlertState>,
     history: Mutex<VecDeque<HistorySample>>,
     hist_last_req: AtomicU64,
@@ -217,17 +218,11 @@ impl State {
         self.backends.iter().filter(|b| b.healthy.load(Ordering::Relaxed)).count()
     }
 
-    fn record_platform(&self, pq: &str, status: u16, ms: u64) {
-        let name = match pq.split("category_p=").nth(1) {
-            Some(rest) => rest.split('&').next().unwrap_or(""),
-            None => return,
-        };
-        if name.is_empty() || name.len() > 40
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+    fn record_stat(map: &Mutex<HashMap<String, PlatformStat>>, name: &str, status: u16, ms: u64) {
+        if name.is_empty() || name.len() > 60 {
             return;
         }
-        if let Ok(mut map) = self.platforms.lock() {
+        if let Ok(mut map) = map.lock() {
             if !map.contains_key(name) && map.len() >= 128 {
                 return;
             }
@@ -237,6 +232,19 @@ impl State {
                 e.status_5xx += 1;
             }
             e.ewma_ms = if e.requests == 1 { ms } else { (e.ewma_ms * 4 + ms) / 5 };
+        }
+    }
+
+    fn record_platform(&self, pq: &str, status: u16, ms: u64) {
+        if let Some(rest) = pq.split("category_p=").nth(1) {
+            let name = rest.split('&').next().unwrap_or("");
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                Self::record_stat(&self.platforms, name, status, ms);
+            }
+        }
+        let ep = pq.split('?').next().unwrap_or("/");
+        if ep.starts_with("/api/") {
+            Self::record_stat(&self.endpoints, ep, status, ms);
         }
     }
 
@@ -708,6 +716,20 @@ fn status_json(state: &State) -> String {
             ));
         }
     }
+    out.push_str("],\"endpoints\":[");
+    if let Ok(map) = state.endpoints.lock() {
+        let mut rows: Vec<(&String, &PlatformStat)> = map.iter().collect();
+        rows.sort_by(|a, b| b.1.requests.cmp(&a.1.requests));
+        for (i, (name, p)) in rows.iter().take(15).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{}}}",
+                json_escape(name), p.requests, p.status_5xx, p.ewma_ms
+            ));
+        }
+    }
     out.push_str("],\"slow\":[");
     if let Ok(q) = state.slow.lock() {
         for (i, e) in q.iter().rev().enumerate() {
@@ -837,6 +859,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 <section class="grid" id="backends"></section>
 <section class="glass panel" style="margin-bottom:22px"><h2>Last hour</h2><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
 <section class="glass panel" style="margin-bottom:22px"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
+<section class="glass panel" style="margin-bottom:22px"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
 <footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
 </div>
@@ -881,6 +904,10 @@ async function refresh(){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
    return '<div class="slow-row"><b style="min-width:130px">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No platform traffic yet.</div>';
+  document.getElementById('endpoints').innerHTML=(s.endpoints&&s.endpoints.length)?s.endpoints.map(function(p){
+   var rate=p.requests?(p.status_5xx*100/p.requests):0;
+   return '<div class="slow-row"><b style="min-width:190px;font-family:ui-monospace,Menlo,monospace;font-weight:600">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+  }).join(''):'<div class="empty">No endpoint traffic yet.</div>';
   document.getElementById('slow').innerHTML=s.slow.length?s.slow.slice(0,5).map(function(e){
    return '<div class="slow-row"><time>'+new Date(e.at*1000).toLocaleTimeString('en-US')+'</time><b>'+e.method+'</b><span class="path">'+e.path+'</span><span style="color:var(--dim)">→ '+e.backend+' · '+e.status+'</span><span class="ms">'+fmt(e.ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No slow requests yet. Nice.</div>';
@@ -1124,6 +1151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         svc_latency_ms: Mutex::new((-1, -1)),
         lag_degraded_ms,
         platforms: Mutex::new(HashMap::new()),
+        endpoints: Mutex::new(HashMap::new()),
         alerts: Mutex::new(AlertState::default()),
         history: Mutex::new(VecDeque::new()),
         hist_last_req: AtomicU64::new(0),
