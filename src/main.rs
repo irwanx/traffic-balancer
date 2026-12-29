@@ -12,7 +12,7 @@
 // Env: LISTEN_ADDR (default 127.0.0.1:8888), BACKENDS (koma, host:port),
 //      HEALTH_INTERVAL_SECS (5), LAG_DEGRADED_MS (1000)
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,6 +60,7 @@ fn now_unix() -> u64 {
 
 struct Backend {
     addr: String,
+    weight: f64,
     healthy: AtomicBool,
     degraded: AtomicBool,
     fail_streak: AtomicUsize,
@@ -79,9 +80,10 @@ struct Backend {
 }
 
 impl Backend {
-    fn new(addr: String) -> Self {
+    fn new(addr: String, weight: f64) -> Self {
         Backend {
             addr,
+            weight: if weight > 0.0 { weight } else { 1.0 },
             healthy: AtomicBool::new(true),
             degraded: AtomicBool::new(false),
             fail_streak: AtomicUsize::new(0),
@@ -143,7 +145,8 @@ impl Backend {
         if self.degraded.load(Ordering::Relaxed) {
             s += 5000;
         }
-        s
+        // Bobot < 1 = server dikasih jatah lebih sedikit (skor dinaikkan).
+        (s as f64 / self.weight) as u64
     }
 }
 
@@ -156,6 +159,22 @@ struct SlowEntry {
     status: u16,
 }
 
+#[derive(Default)]
+struct PlatformStat {
+    requests: u64,
+    status_5xx: u64,
+    ewma_ms: u64,
+}
+
+#[derive(Default)]
+struct AlertState {
+    down_alerted: Vec<bool>,
+    degraded_alerted: Vec<bool>,
+    last_total_req: u64,
+    last_total_5xx: u64,
+    last_spike_alert: u64,
+}
+
 struct State {
     backends: Vec<Backend>,
     counter: AtomicUsize,
@@ -166,11 +185,36 @@ struct State {
     slow: Mutex<VecDeque<SlowEntry>>,
     svc_latency_ms: Mutex<(i64, i64)>, // (mysql, redis) -1 = mati
     lag_degraded_ms: u64,
+    platforms: Mutex<HashMap<String, PlatformStat>>,
+    alerts: Mutex<AlertState>,
 }
 
 impl State {
     fn healthy_count(&self) -> usize {
         self.backends.iter().filter(|b| b.healthy.load(Ordering::Relaxed)).count()
+    }
+
+    fn record_platform(&self, pq: &str, status: u16, ms: u64) {
+        let name = match pq.split("category_p=").nth(1) {
+            Some(rest) => rest.split('&').next().unwrap_or(""),
+            None => return,
+        };
+        if name.is_empty() || name.len() > 40
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return;
+        }
+        if let Ok(mut map) = self.platforms.lock() {
+            if !map.contains_key(name) && map.len() >= 128 {
+                return;
+            }
+            let e = map.entry(name.to_string()).or_default();
+            e.requests += 1;
+            if status >= 500 && status != 503 {
+                e.status_5xx += 1;
+            }
+            e.ewma_ms = if e.requests == 1 { ms } else { (e.ewma_ms * 4 + ms) / 5 };
+        }
     }
 
     // Urutan percobaan: backend sehat diurutkan skor terendah dulu.
@@ -300,6 +344,96 @@ async fn tcp_latency(addr: &str) -> i64 {
     }
 }
 
+fn telegram_alert(text: String) {
+    let token = std::env::var("TELEGRAM_BOT_TOKEN")
+        .or_else(|_| std::env::var("BOT_TOKEN"))
+        .unwrap_or_default();
+    let chat = std::env::var("TELEGRAM_CHAT_ID")
+        .or_else(|_| std::env::var("BOT_OWNER_IDS"))
+        .unwrap_or_default();
+    let chat = chat.split(',').next().unwrap_or("").trim().to_string();
+    if token.is_empty() || chat.is_empty() {
+        return;
+    }
+    // Token lewat stdin curl (-K -), tidak muncul di daftar proses.
+    let cfg = format!(
+        "url = \"https://api.telegram.org/bot{}/sendMessage\"\ndata-urlencode = \"chat_id={}\"\ndata-urlencode = \"text={}\"\n",
+        token,
+        chat,
+        text.replace('\\', " ").replace('"', "'").replace('\n', " ")
+    );
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("curl")
+            .args(["-s", "-m", "10", "-K", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(cfg.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    });
+}
+
+fn check_alerts(state: &State) {
+    let now = now_unix();
+    let mut msgs: Vec<String> = Vec::new();
+    if let Ok(mut a) = state.alerts.lock() {
+        if a.down_alerted.len() != state.backends.len() {
+            a.down_alerted = vec![false; state.backends.len()];
+            a.degraded_alerted = vec![false; state.backends.len()];
+        }
+        for (i, b) in state.backends.iter().enumerate() {
+            let healthy = b.healthy.load(Ordering::Relaxed);
+            let degraded = b.degraded.load(Ordering::Relaxed);
+            let since = b.state_since.load(Ordering::Relaxed);
+            let dur = now.saturating_sub(since);
+            if !healthy && dur >= 60 && !a.down_alerted[i] {
+                a.down_alerted[i] = true;
+                msgs.push(format!("🔴 Server {} DOWN for {}s (health check failed)", i + 1, dur));
+            }
+            if healthy && a.down_alerted[i] {
+                a.down_alerted[i] = false;
+                msgs.push(format!("🟢 Server {} is back UP", i + 1));
+            }
+            if healthy && degraded && dur >= 120 && !a.degraded_alerted[i] {
+                a.degraded_alerted[i] = true;
+                msgs.push(format!(
+                    "🟡 Server {} DEGRADED for {}s (event-loop lag {}ms)",
+                    i + 1, dur, b.lag_ms.load(Ordering::Relaxed)
+                ));
+            }
+            if !degraded {
+                a.degraded_alerted[i] = false;
+            }
+        }
+        // 5xx spike: delta sejak cek terakhir (503 maintenance tidak dihitung)
+        let total_req: u64 = state.backends.iter().map(|b| b.requests.load(Ordering::Relaxed)).sum();
+        let total_5xx: u64 = state.backends.iter().map(|b| b.status_5xx.load(Ordering::Relaxed)).sum();
+        let d_req = total_req.saturating_sub(a.last_total_req);
+        let d_5xx = total_5xx.saturating_sub(a.last_total_5xx);
+        if a.last_total_req > 0 && d_req >= 50 && d_5xx * 10 > d_req
+            && now.saturating_sub(a.last_spike_alert) >= 600
+        {
+            a.last_spike_alert = now;
+            msgs.push(format!(
+                "🟠 5xx spike: {}/{} requests ({:.0}%) in the last interval",
+                d_5xx, d_req, d_5xx as f64 * 100.0 / d_req as f64
+            ));
+        }
+        a.last_total_req = total_req;
+        a.last_total_5xx = total_5xx;
+    }
+    for m in msgs {
+        println!("[alert] {}", m);
+        telegram_alert(m);
+    }
+}
+
 async fn health_loop(state: Arc<State>, interval_secs: u64) {
     let mut tick = interval_at(
         tokio::time::Instant::now(),
@@ -313,6 +447,7 @@ async fn health_loop(state: Arc<State>, interval_secs: u64) {
         for h in handles {
             let _ = h.await;
         }
+        check_alerts(&state);
         let (my, rd) = tokio::join!(tcp_latency("127.0.0.1:3306"), tcp_latency("127.0.0.1:6379"));
         if let Ok(mut s) = state.svc_latency_ms.lock() {
             *s = (my, rd);
@@ -450,7 +585,7 @@ fn status_json(state: &State) -> String {
         let hist: Vec<String> = b.hist.iter().map(|h| h.load(Ordering::Relaxed).to_string()).collect();
         let err = b.last_error.lock().map(|e| e.clone()).unwrap_or_default();
         out.push_str(&format!(
-            "{{\"label\":\"Server {}\",\"state\":\"{}\",\"inflight\":{},\"requests\":{},\"errors\":{},\"timeouts\":{},\"status_5xx\":{},\"ewma_ms\":{},\"lag_ms\":{},\"bytes_in\":{},\"bytes_out\":{},\"transitions\":{},\"state_since\":{},\"hist\":[{}],\"last_error\":\"{}\"}}",
+            "{{\"label\":\"Server {}\",\"state\":\"{}\",\"inflight\":{},\"requests\":{},\"errors\":{},\"timeouts\":{},\"status_5xx\":{},\"ewma_ms\":{},\"lag_ms\":{},\"bytes_in\":{},\"bytes_out\":{},\"transitions\":{},\"state_since\":{},\"hist\":[{}],\"weight\":{},\"last_error\":\"{}\"}}",
             i + 1,
             if !b.healthy.load(Ordering::Relaxed) {
                 "down"
@@ -471,6 +606,7 @@ fn status_json(state: &State) -> String {
             b.transitions.load(Ordering::Relaxed),
             b.state_since.load(Ordering::Relaxed),
             hist.join(","),
+            b.weight,
             json_escape(&err)
         ));
     }
@@ -478,7 +614,21 @@ fn status_json(state: &State) -> String {
     out.push_str(&server_json());
     let (my, rd) = state.svc_latency_ms.lock().map(|s| *s).unwrap_or((-1, -1));
     out.push_str(&format!(",\"database_tcp_ms\":{},\"cache_tcp_ms\":{}", my, rd));
-    out.push_str(",\"slow\":[");
+    out.push_str(",\"platforms\":[");
+    if let Ok(map) = state.platforms.lock() {
+        let mut rows: Vec<(&String, &PlatformStat)> = map.iter().collect();
+        rows.sort_by(|a, b| b.1.requests.cmp(&a.1.requests));
+        for (i, (name, p)) in rows.iter().take(20).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{}}}",
+                name, p.requests, p.status_5xx, p.ewma_ms
+            ));
+        }
+    }
+    out.push_str("],\"slow\":[");
     if let Ok(q) = state.slow.lock() {
         for (i, e) in q.iter().rev().enumerate() {
             if i > 0 {
@@ -589,6 +739,7 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 </header>
 <section class="stats" id="stats"></section>
 <section class="grid" id="backends"></section>
+<section class="glass panel" style="margin-bottom:22px"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
 <footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
 </div>
@@ -620,12 +771,17 @@ async function refresh(){
    '<div><span>Transitions</span><b>'+b.transitions+'</b></div>'+
    '<div><span>Traffic in</span><b>'+mb(Math.round(b.bytes_in/1048576))+'</b></div>'+
    '<div><span>Traffic out</span><b>'+mb(Math.round(b.bytes_out/1048576))+'</b></div>'+
+   '<div><span>Weight</span><b>'+b.weight+'</b></div>'+
    '</div>'+
    '<div class="bar"><i style="width:'+pct+'%"></i></div>'+
    '<div class="barlabel"><span>EWMA latency '+b.ewma_ms+' ms</span><span>event-loop lag '+b.lag_ms+' ms</span></div>'+
    (b.state!=='up'&&b.last_error?'<div class="err">'+b.last_error+'</div>':'')+
    '</article>';
   }).join('');
+  document.getElementById('platforms').innerHTML=(s.platforms&&s.platforms.length)?s.platforms.map(function(p){
+   var rate=p.requests?(p.status_5xx*100/p.requests):0;
+   return '<div class="slow-row"><b style="min-width:130px">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+  }).join(''):'<div class="empty">No platform traffic yet.</div>';
   document.getElementById('slow').innerHTML=s.slow.length?s.slow.slice(0,5).map(function(e){
    return '<div class="slow-row"><time>'+new Date(e.at*1000).toLocaleTimeString('en-US')+'</time><b>'+e.method+'</b><span class="path">'+e.path+'</span><span style="color:var(--dim)">→ '+e.backend+' · '+e.status+'</span><span class="ms">'+fmt(e.ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No slow requests yet. Nice.</div>';
@@ -708,6 +864,7 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         match result {
             Ok(Ok(resp)) => {
                 let status = resp.status();
+                state.record_platform(&pq, status.as_u16(), ms);
                 // 503 = platform maintenance (sengaja off), bukan error.
                 if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
                     b.status_5xx.fetch_add(1, Ordering::Relaxed);
@@ -733,6 +890,7 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
                 return Ok(resp.map(|body| body.boxed_unsync()));
             }
             Ok(Err(e)) => {
+                state.record_platform(&pq, 502, ms);
                 b.errors.fetch_add(1, Ordering::Relaxed);
                 state.total_errors.fetch_add(1, Ordering::Relaxed);
                 b.set_state(false, false, &e.to_string());
@@ -747,6 +905,7 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
                 ));
             }
             Err(_) => {
+                state.record_platform(&pq, 504, ms);
                 b.errors.fetch_add(1, Ordering::Relaxed);
                 b.timeouts.fetch_add(1, Ordering::Relaxed);
                 state.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -782,8 +941,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
 
+    let weights: Vec<f64> = std::env::var("BACKEND_WEIGHTS")
+        .unwrap_or_else(|_| "0.5,1,1,1,1,1,1,1".to_string())
+        .split(',')
+        .map(|w| w.trim().parse().unwrap_or(1.0))
+        .collect();
     let state = Arc::new(State {
-        backends: load_backends().into_iter().map(Backend::new).collect(),
+        backends: load_backends()
+            .into_iter()
+            .enumerate()
+            .map(|(i, addr)| Backend::new(addr, *weights.get(i).unwrap_or(&1.0)))
+            .collect(),
         counter: AtomicUsize::new(0),
         client: Client::builder(TokioExecutor::new()).build(connector),
         started: Instant::now(),
@@ -792,6 +960,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         slow: Mutex::new(VecDeque::new()),
         svc_latency_ms: Mutex::new((-1, -1)),
         lag_degraded_ms,
+        platforms: Mutex::new(HashMap::new()),
+        alerts: Mutex::new(AlertState::default()),
     });
 
     // Cek awal sebelum menerima trafik
