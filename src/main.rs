@@ -1291,20 +1291,6 @@ fn status_json(state: &State) -> String {
             ));
         }
     }
-    out.push_str("],\"endpoints\":[");
-    if let Ok(map) = state.endpoints.lock() {
-        let mut rows: Vec<(&String, &PlatformStat)> = map.iter().collect();
-        rows.sort_by(|a, b| b.1.requests.cmp(&a.1.requests));
-        for (i, (name, p)) in rows.iter().take(15).enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str(&format!(
-                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{}}}",
-                json_escape(name), p.requests, p.status_5xx, p.ewma_ms
-            ));
-        }
-    }
     out.push_str("],\"slow\":[");
     if let Ok(q) = state.slow.lock() {
         for (i, e) in q.iter().rev().filter(|e| !e.path.contains("quickplay")).enumerate() {
@@ -1570,7 +1556,6 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 <section class="glass panel wide"><h2>Uptime <span style="color:var(--dim);font-weight:400">(last 30 days)</span></h2><div id="uptimebars"><div class="empty">loading…</div></div></section>
 <section class="glass panel wide"><h2>Traffic <span style="color:var(--dim);font-weight:400" id="chartlabel">(last hour)</span></h2><div style="display:flex;gap:6px;margin-bottom:8px"><button class="rangebtn" data-range="1" style="background:rgba(56,189,248,.18);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:5px 12px;cursor:pointer">1h</button><button class="rangebtn" data-range="6" style="background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:5px 12px;cursor:pointer">6h</button><button class="rangebtn" data-range="24" style="background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:5px 12px;cursor:pointer">24h</button></div><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
 <section class="glass panel"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
-<section class="glass panel"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Top countries</h2><div id="countries"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Status codes <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="codes"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Recent incidents</h2><div id="incidents"><div class="empty">loading…</div></div></section>
@@ -1652,10 +1637,6 @@ async function refresh(){
    var col=c.code>=500?'var(--down)':c.code>=400?'var(--deg)':'var(--up)';
    return '<div class="slow-row"><b style="min-width:70px;color:'+col+'">'+c.code+'</b><span style="color:var(--dim)">'+fmt(c.count)+' req</span><span class="ms" style="color:var(--dim)">'+pct.toFixed(1)+'%</span></div>';
   }).join(''):'<div class="empty">No responses yet.</div>';
-  document.getElementById('endpoints').innerHTML=(s.endpoints&&s.endpoints.length)?s.endpoints.map(function(p){
-   var rate=p.requests?(p.status_5xx*100/p.requests):0;
-   return '<div class="slow-row"><b style="min-width:190px;font-family:ui-monospace,Menlo,monospace;font-weight:600">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
-  }).join(''):'<div class="empty">No endpoint traffic yet.</div>';
   document.getElementById('countries').innerHTML=(s.countries&&s.countries.length)?s.countries.map(function(p){
    var flag=p.name.split('').map(function(ch){return String.fromCodePoint(127397+ch.charCodeAt(0))}).join('');
    return '<div class="slow-row"><b style="min-width:86px"><span style="font-size:17px;vertical-align:-2px">'+flag+'</span> '+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
