@@ -1339,12 +1339,6 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 <section class="glass panel"><h2>Recent incidents</h2><div id="incidents"><div class="empty">loading…</div></div></section>
 <section class="glass panel wide"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
 </div>
-<section class="glass panel wide" style="margin-top:14px"><h2>Admin controls</h2>
-<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-<input id="admintoken" type="password" placeholder="Admin token" style="background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 10px;min-width:220px">
-<button id="adminsave" style="background:rgba(255,255,255,.08);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 14px;cursor:pointer">Save token</button>
-<span id="adminmsg" style="color:var(--dim);font-size:13px">Drain buttons appear after the token is saved in this browser.</span>
-</div><div id="adminbtns" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div></section>
 <footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
 </div>
 <script>
@@ -1352,27 +1346,6 @@ function fmt(n){return n.toLocaleString('en-US')}
 function mb(n){return n>=1024?(n/1024).toFixed(1)+' GB':n+' MB'}
 function dur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+(h?h+'h ':'')+m+'m'}
 function stat(label,value,note){return '<div class="glass stat"><div class="label">'+label+'</div><div class="value">'+value+'</div><div class="note">'+note+'</div></div>'}
-function adminToken(){try{return localStorage.getItem('bal_admin_token')||''}catch(e){return ''}}
-function renderAdmin(s){
- var box=document.getElementById('adminbtns');
- if(!adminToken()){box.innerHTML='';return}
- box.innerHTML=s.backends.map(function(b,i){
-  var draining=b.state==='draining';
-  return '<button data-drain="'+(i+1)+'" data-on="'+(draining?'off':'on')+'" style="background:'+(draining?'rgba(52,211,153,.15)':'rgba(251,191,36,.12)')+';border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 12px;cursor:pointer">'+(draining?'Undrain':'Drain')+' Server '+(i+1)+'</button>';
- }).join('');
- box.querySelectorAll('button').forEach(function(btn){btn.onclick=async function(){
-  var r=await fetch('/__drain?server='+btn.dataset.drain+'&state='+btn.dataset.on,{headers:{'x-admin-token':adminToken()}});
-  document.getElementById('adminmsg').textContent=await r.text();
-  refresh();
- }});
-}
-document.getElementById('adminsave').onclick=function(){
- var v=document.getElementById('admintoken').value.trim();
- try{if(v)localStorage.setItem('bal_admin_token',v);else localStorage.removeItem('bal_admin_token')}catch(e){}
- document.getElementById('admintoken').value='';
- document.getElementById('adminmsg').textContent=v?'Token saved in this browser.':'Token cleared.';
- refresh();
-};
 async function refresh(){
  try{
   var s=await (await fetch('/__status')).json();
@@ -1418,7 +1391,6 @@ async function refresh(){
    var col=c.code>=500?'var(--down)':c.code>=400?'var(--deg)':'var(--up)';
    return '<div class="slow-row"><b style="min-width:70px;color:'+col+'">'+c.code+'</b><span style="color:var(--dim)">'+fmt(c.count)+' req</span><span class="ms" style="color:var(--dim)">'+pct.toFixed(1)+'%</span></div>';
   }).join(''):'<div class="empty">No responses yet.</div>';
-  renderAdmin(s);
   document.getElementById('endpoints').innerHTML=(s.endpoints&&s.endpoints.length)?s.endpoints.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
    return '<div class="slow-row"><b style="min-width:190px;font-family:ui-monospace,Menlo,monospace;font-weight:600">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
