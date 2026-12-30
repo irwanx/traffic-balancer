@@ -1409,12 +1409,12 @@ fn status_json(state: &State) -> String {
         };
         let budget_left_min = (budget_total_min - down_avg_min).max(0.0);
         out.push_str(&format!(
-            ",\"slo_pct\":{},\"slo_budget_left_min\":{}",
+            "],\"slo_pct\":{},\"slo_budget_left_min\":{}",
             slo_pct,
             (budget_left_min * 10.0).round() / 10.0
         ));
     }
-    out.push_str("],\"history_min\":[");
+    out.push_str(",\"history_min\":[");
     if let Ok(h) = state.history_min.lock() {
         for (i, x) in h.iter().enumerate() {
             if i > 0 {
