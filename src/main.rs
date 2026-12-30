@@ -316,6 +316,14 @@ impl State {
     fn record_platform(&self, pq: &str, status: u16, ms: u64) {
         self.record_status_code(status);
         if let Some(name) = Self::platform_name(pq) {
+            if name == "quickplay" {
+                // Platform internal: tidak ditampilkan di log/dashboard publik.
+                let ep = pq.split('?').next().unwrap_or("/");
+                if ep.starts_with("/api/") {
+                    Self::record_stat(&self.endpoints, ep, status, ms);
+                }
+                return;
+            }
             Self::record_stat(&self.platforms, &name, status, ms);
             // Circuit breaker per platform: jendela 60 detik, >=30 request
             // dan >50% 5xx (503 maintenance tidak dihitung) -> buka 60 detik.
@@ -1121,7 +1129,8 @@ fn status_json(state: &State) -> String {
     out.push_str(&format!(",\"database_tcp_ms\":{},\"cache_tcp_ms\":{}", my, rd));
     out.push_str(",\"platforms\":[");
     if let Ok(map) = state.platforms.lock() {
-        let mut rows: Vec<(&String, &PlatformStat)> = map.iter().collect();
+        let mut rows: Vec<(&String, &PlatformStat)> =
+            map.iter().filter(|(name, _)| name.as_str() != "quickplay").collect();
         rows.sort_by(|a, b| b.1.requests.cmp(&a.1.requests));
         for (i, (name, p)) in rows.iter().take(20).enumerate() {
             if i > 0 {
@@ -1149,7 +1158,7 @@ fn status_json(state: &State) -> String {
     }
     out.push_str("],\"slow\":[");
     if let Ok(q) = state.slow.lock() {
-        for (i, e) in q.iter().rev().enumerate() {
+        for (i, e) in q.iter().rev().filter(|e| !e.path.contains("quickplay")).enumerate() {
             if i > 0 {
                 out.push(',');
             }
