@@ -258,6 +258,12 @@ struct State {
     bw_out_bps: AtomicU64,
     last_bytes_in: AtomicU64,
     last_bytes_out: AtomicU64,
+    daily: Mutex<HashMap<(usize, u64), (u64, u64)>>,
+    history_min: Mutex<VecDeque<HistorySample>>,
+    hist_min_last_at: AtomicU64,
+    hist_min_last_req: AtomicU64,
+    hist_min_last_5xx: AtomicU64,
+    platform_trend: Mutex<HashMap<String, (u64, u64, u64)>>, // name -> (hour, prev_hour_req, hour_start_count)
 }
 
 impl State {
@@ -549,6 +555,17 @@ fn check_alerts(state: &Arc<State>, interval_secs: u64) {
             } else {
                 b.down_secs.fetch_add(interval_secs, Ordering::Relaxed);
             }
+            {
+                let day = (now + 7 * 3600) / 86400;
+                if let Ok(mut daily) = state.daily.lock() {
+                    let e = daily.entry((i, day)).or_insert((0, 0));
+                    if healthy {
+                        e.0 += interval_secs;
+                    } else {
+                        e.1 += interval_secs;
+                    }
+                }
+            }
             let cur_state = if b.drained.load(Ordering::Relaxed) {
                 "draining"
             } else if !healthy {
@@ -737,6 +754,42 @@ fn sample_history(state: &State) {
             h.pop_front();
         }
     }
+    // Sampel per menit untuk chart 24 jam + tren platform per jam.
+    let last_min = state.hist_min_last_at.load(Ordering::Relaxed);
+    if now.saturating_sub(last_min) >= 60 {
+        state.hist_min_last_at.store(now, Ordering::Relaxed);
+        let d_req_min =
+            total_req.saturating_sub(state.hist_min_last_req.swap(total_req, Ordering::Relaxed));
+        let d_5xx_min =
+            total_5xx.saturating_sub(state.hist_min_last_5xx.swap(total_5xx, Ordering::Relaxed));
+        if last_min > 0 {
+            if let Ok(mut h) = state.history_min.lock() {
+                h.push_back(HistorySample {
+                    at: now,
+                    req_per_min: d_req_min * 60 / now.saturating_sub(last_min).max(1),
+                    ewma_ms: ewma,
+                    load_x100,
+                    status_5xx: d_5xx_min,
+                });
+                while h.len() > 1440 {
+                    h.pop_front();
+                }
+            }
+        }
+        let hour = now / 3600;
+        if let (Ok(platforms), Ok(mut trend)) =
+            (state.platforms.lock(), state.platform_trend.lock())
+        {
+            for (name, p) in platforms.iter() {
+                let e = trend.entry(name.clone()).or_insert((hour, 0, p.requests));
+                if e.0 != hour {
+                    e.1 = p.requests.saturating_sub(e.2);
+                    e.2 = p.requests;
+                    e.0 = hour;
+                }
+            }
+        }
+    }
 }
 
 fn stats_file() -> String {
@@ -777,6 +830,27 @@ fn save_stats(state: &State) {
             for (name, p) in map.iter() {
                 out.push_str(&format!("{} {} {} {} {}\n", tag, name, p.requests, p.status_5xx, p.ewma_ms));
             }
+        }
+    }
+    if let Ok(daily) = state.daily.lock() {
+        let cutoff = (now_unix() + 7 * 3600) / 86400;
+        for ((server, day), (up, down)) in daily.iter() {
+            if *day + 40 >= cutoff {
+                out.push_str(&format!("daily {} {} {} {}\n", server, day, up, down));
+            }
+        }
+    }
+    if let Ok(h) = state.history_min.lock() {
+        for s in h.iter() {
+            out.push_str(&format!(
+                "histmin {} {} {} {} {}\n",
+                s.at, s.req_per_min, s.ewma_ms, s.load_x100, s.status_5xx
+            ));
+        }
+    }
+    if let Ok(trend) = state.platform_trend.lock() {
+        for (name, (hour, prev, start)) in trend.iter() {
+            out.push_str(&format!("trend {} {} {} {}\n", name, hour, prev, start));
         }
     }
     if let Ok(codes) = state.status_codes.lock() {
@@ -857,6 +931,33 @@ fn load_stats(state: &State) {
                                 ..Default::default()
                             },
                         );
+                    }
+                }
+            }
+            "daily" => {
+                if parts.len() >= 5 {
+                    if let Ok(mut daily) = state.daily.lock() {
+                        daily.insert((num(1) as usize, num(2)), (num(3), num(4)));
+                    }
+                }
+            }
+            "histmin" => {
+                if parts.len() >= 6 {
+                    if let Ok(mut h) = state.history_min.lock() {
+                        h.push_back(HistorySample {
+                            at: num(1),
+                            req_per_min: num(2),
+                            ewma_ms: num(3),
+                            load_x100: num(4),
+                            status_5xx: num(5),
+                        });
+                    }
+                }
+            }
+            "trend" => {
+                if parts.len() >= 5 {
+                    if let Ok(mut trend) = state.platform_trend.lock() {
+                        trend.insert(parts[1].to_string(), (num(2), num(3), num(4)));
                     }
                 }
             }
@@ -1136,9 +1237,24 @@ fn status_json(state: &State) -> String {
             if i > 0 {
                 out.push(',');
             }
+            let (trend_pct, hour_req) = state
+                .platform_trend
+                .lock()
+                .ok()
+                .and_then(|t| t.get(name.as_str()).copied())
+                .map(|(_, prev, start)| {
+                    let cur = p.requests.saturating_sub(start);
+                    let pct = if prev > 0 {
+                        ((cur as f64 - prev as f64) * 100.0 / prev as f64).round() as i64
+                    } else {
+                        0
+                    };
+                    (pct, cur)
+                })
+                .unwrap_or((0, 0));
             out.push_str(&format!(
-                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{},\"breaker_open\":{}}}",
-                name, p.requests, p.status_5xx, p.ewma_ms, now_unix() < p.breaker_until
+                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{},\"breaker_open\":{},\"trend_pct\":{},\"hour_requests\":{}}}",
+                name, p.requests, p.status_5xx, p.ewma_ms, now_unix() < p.breaker_until, trend_pct, hour_req
             ));
         }
     }
@@ -1231,6 +1347,48 @@ fn status_json(state: &State) -> String {
                 "{{\"at\":{},\"req_per_min\":{},\"ewma_ms\":{},\"load_x100\":{},\"status_5xx\":{}}}",
                 x.at, x.req_per_min, x.ewma_ms, x.load_x100, x.status_5xx
             ));
+        }
+    }
+    out.push_str("],\"history_min\":[");
+    if let Ok(h) = state.history_min.lock() {
+        for (i, x) in h.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"at\":{},\"req_per_min\":{},\"ewma_ms\":{},\"load_x100\":{},\"status_5xx\":{}}}",
+                x.at, x.req_per_min, x.ewma_ms, x.load_x100, x.status_5xx
+            ));
+        }
+    }
+    out.push_str("],\"daily_uptime\":[");
+    {
+        let today = (now_unix() + 7 * 3600) / 86400;
+        let daily = state.daily.lock().ok();
+        for server in 0..state.backends.len() {
+            if server > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            for offset in (0..30u64).rev() {
+                if offset != 29 {
+                    out.push(',');
+                }
+                let day = today.saturating_sub(offset);
+                let pct = daily
+                    .as_ref()
+                    .and_then(|d| d.get(&(server, day)).copied())
+                    .map(|(up, down)| {
+                        if up + down > 0 {
+                            (up as f64 * 10000.0 / (up + down) as f64).round() / 100.0
+                        } else {
+                            -1.0
+                        }
+                    })
+                    .unwrap_or(-1.0);
+                out.push_str(&format!("{}", pct));
+            }
+            out.push(']');
         }
     }
     out.push_str("]}");
@@ -1340,7 +1498,8 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 <section class="stats" id="stats"></section>
 <section class="grid" id="backends"></section>
 <div class="panels">
-<section class="glass panel wide"><h2>Last hour</h2><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
+<section class="glass panel wide"><h2>Uptime <span style="color:var(--dim);font-weight:400">(last 30 days)</span></h2><div id="uptimebars"><div class="empty">loading…</div></div></section>
+<section class="glass panel wide"><h2>Traffic <span style="color:var(--dim);font-weight:400" id="chartlabel">(last hour)</span></h2><div style="display:flex;gap:6px;margin-bottom:8px"><button class="rangebtn" data-range="1" style="background:rgba(56,189,248,.18);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:5px 12px;cursor:pointer">1h</button><button class="rangebtn" data-range="6" style="background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:5px 12px;cursor:pointer">6h</button><button class="rangebtn" data-range="24" style="background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:5px 12px;cursor:pointer">24h</button></div><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
 <section class="glass panel"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Top countries</h2><div id="countries"><div class="empty">loading…</div></div></section>
@@ -1355,6 +1514,21 @@ function fmt(n){return n.toLocaleString('en-US')}
 function mb(n){return n>=1024?(n/1024).toFixed(1)+' GB':n+' MB'}
 function dur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+(h?h+'h ':'')+m+'m'}
 function stat(label,value,note){return '<div class="glass stat"><div class="label">'+label+'</div><div class="value">'+value+'</div><div class="note">'+note+'</div></div>'}
+var chartRange=1,lastStatus=null;
+document.querySelectorAll('.rangebtn').forEach(function(btn){btn.onclick=function(){
+ chartRange=parseInt(btn.dataset.range,10);
+ document.querySelectorAll('.rangebtn').forEach(function(b){b.style.background='rgba(255,255,255,.06)'});
+ btn.style.background='rgba(56,189,248,.18)';
+ if(lastStatus)drawRange(lastStatus);
+}});
+function drawRange(s){
+ var label=document.getElementById('chartlabel');
+ if(chartRange===1){label.textContent='(last hour)';drawChart(s.history||[]);return}
+ var cutoff=Date.now()/1000-chartRange*3600;
+ var h=(s.history_min||[]).filter(function(x){return x.at>=cutoff});
+ label.textContent='(last '+chartRange+' hours)';
+ drawChart(h);
+}
 async function refresh(){
  try{
   var s=await (await fetch('/__status')).json();
@@ -1390,10 +1564,18 @@ async function refresh(){
    (b.state!=='up'&&b.last_error?'<div class="err">'+b.last_error+'</div>':'')+
    '</article>';
   }).join('');
-  drawChart(s.history||[]);
+  lastStatus=s;drawRange(s);
+  document.getElementById('uptimebars').innerHTML=(s.daily_uptime||[]).map(function(days,i){
+   var bars=days.map(function(pct){
+    var col=pct<0?'rgba(255,255,255,.08)':pct>=99.9?'var(--up)':pct>=99?'#a3e635':pct>=95?'var(--deg)':'var(--down)';
+    var title=pct<0?'no data':pct.toFixed(2)+'% uptime';
+    return '<span title="'+title+'" style="flex:1;height:26px;border-radius:3px;background:'+col+'"></span>';
+   }).join('');
+   return '<div style="display:flex;align-items:center;gap:10px;margin:5px 0"><b style="min-width:70px">Server '+(i+1)+'</b><div style="display:flex;gap:2px;flex:1">'+bars+'</div><span style="color:var(--dim);min-width:64px;text-align:right">'+(s.backends[i]?s.backends[i].uptime_pct.toFixed(2)+'%':'')+'</span></div>';
+  }).join('');
   document.getElementById('platforms').innerHTML=(s.platforms&&s.platforms.length)?s.platforms.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
-   return '<div class="slow-row"><img src="/logo/'+p.name+'.png" alt="" onerror="this.remove()" style="width:22px;height:22px;border-radius:6px;object-fit:cover;flex:none"><b style="min-width:118px">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+   return '<div class="slow-row"><img src="/logo/'+p.name+'.png" alt="" onerror="this.remove()" style="width:22px;height:22px;border-radius:6px;object-fit:cover;flex:none"><b style="min-width:118px">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span>'+(p.trend_pct?'<span style="color:'+(p.trend_pct>0?'var(--up)':'var(--down)')+';font-size:12px">'+(p.trend_pct>0?'▲ +':'▼ ')+p.trend_pct+'% /h</span>':'')+'</div>';
   }).join(''):'<div class="empty">No platform traffic yet.</div>';
   document.getElementById('codes').innerHTML=(s.status_codes&&s.status_codes.length)?s.status_codes.map(function(c){
    var pct=s.total_requests?(c.count*100/s.total_requests):0;
@@ -1713,6 +1895,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bw_out_bps: AtomicU64::new(0),
         last_bytes_in: AtomicU64::new(0),
         last_bytes_out: AtomicU64::new(0),
+        daily: Mutex::new(HashMap::new()),
+        history_min: Mutex::new(VecDeque::new()),
+        hist_min_last_at: AtomicU64::new(0),
+        hist_min_last_req: AtomicU64::new(0),
+        hist_min_last_5xx: AtomicU64::new(0),
+        platform_trend: Mutex::new(HashMap::new()),
     });
     load_stats(&state);
 
