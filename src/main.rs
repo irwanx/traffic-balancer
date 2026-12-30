@@ -1384,7 +1384,7 @@ async function refresh(){
   drawChart(s.history||[]);
   document.getElementById('platforms').innerHTML=(s.platforms&&s.platforms.length)?s.platforms.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
-   return '<div class="slow-row"><b style="min-width:130px">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+   return '<div class="slow-row"><img src="/logo/'+p.name+'.png" alt="" onerror="this.remove()" style="width:22px;height:22px;border-radius:6px;object-fit:cover;flex:none"><b style="min-width:118px">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No platform traffic yet.</div>';
   document.getElementById('codes').innerHTML=(s.status_codes&&s.status_codes.length)?s.status_codes.map(function(c){
    var pct=s.total_requests?(c.count*100/s.total_requests):0;
