@@ -208,6 +208,10 @@ struct PlatformStat {
     requests: u64,
     status_5xx: u64,
     ewma_ms: u64,
+    window_start: u64,
+    window_req: u64,
+    window_5xx: u64,
+    breaker_until: u64,
 }
 
 #[derive(Default)]
@@ -248,6 +252,7 @@ struct State {
     hist_last_req: AtomicU64,
     hist_last_5xx: AtomicU64,
     hist_last_at: AtomicU64,
+    shed_total: AtomicU64,
 }
 
 impl State {
@@ -272,11 +277,65 @@ impl State {
         }
     }
 
+    fn platform_name(pq: &str) -> Option<String> {
+        let rest = pq.split("category_p=").nth(1)?;
+        let name = rest.split('&').next().unwrap_or("");
+        if !name.is_empty()
+            && name.len() <= 40
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn platform_breaker_open(&self, pq: &str) -> Option<String> {
+        let name = Self::platform_name(pq)?;
+        if let Ok(map) = self.platforms.lock() {
+            if let Some(p) = map.get(&name) {
+                if now_unix() < p.breaker_until {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
     fn record_platform(&self, pq: &str, status: u16, ms: u64) {
-        if let Some(rest) = pq.split("category_p=").nth(1) {
-            let name = rest.split('&').next().unwrap_or("");
-            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                Self::record_stat(&self.platforms, name, status, ms);
+        if let Some(name) = Self::platform_name(pq) {
+            Self::record_stat(&self.platforms, &name, status, ms);
+            // Circuit breaker per platform: jendela 60 detik, >=30 request
+            // dan >50% 5xx (503 maintenance tidak dihitung) -> buka 60 detik.
+            let mut tripped = false;
+            if let Ok(mut map) = self.platforms.lock() {
+                if let Some(p) = map.get_mut(&name) {
+                    let now = now_unix();
+                    if now.saturating_sub(p.window_start) >= 60 {
+                        p.window_start = now;
+                        p.window_req = 0;
+                        p.window_5xx = 0;
+                    }
+                    p.window_req += 1;
+                    if status >= 500 && status != 503 {
+                        p.window_5xx += 1;
+                    }
+                    if p.window_req >= 30
+                        && p.window_5xx * 2 > p.window_req
+                        && now >= p.breaker_until
+                    {
+                        p.breaker_until = now + 60;
+                        tripped = true;
+                    }
+                }
+            }
+            if tripped {
+                let msg = format!(
+                    "🟠 Platform {} circuit breaker open: >50% 5xx in the last minute, fast-failing for 60s",
+                    name
+                );
+                println!("[alert] {}", msg);
+                std::thread::spawn(move || telegram_alert(msg));
             }
         }
         let ep = pq.split('?').next().unwrap_or("/");
@@ -652,13 +711,167 @@ fn sample_history(state: &State) {
     }
 }
 
+fn stats_file() -> String {
+    std::env::var("BALANCER_STATS_FILE").unwrap_or_else(|_| "balancer-stats.txt".to_string())
+}
+
+fn save_stats(state: &State) {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "total {} {} {}\n",
+        state.total_requests.load(Ordering::Relaxed),
+        state.total_errors.load(Ordering::Relaxed),
+        state.shed_total.load(Ordering::Relaxed)
+    ));
+    for (i, b) in state.backends.iter().enumerate() {
+        let hist: Vec<String> = b.hist.iter().map(|h| h.load(Ordering::Relaxed).to_string()).collect();
+        out.push_str(&format!(
+            "backend {} {} {} {} {} {} {} {} {} {} {}\n",
+            i,
+            b.requests.load(Ordering::Relaxed),
+            b.errors.load(Ordering::Relaxed),
+            b.timeouts.load(Ordering::Relaxed),
+            b.status_5xx.load(Ordering::Relaxed),
+            b.bytes_in.load(Ordering::Relaxed),
+            b.bytes_out.load(Ordering::Relaxed),
+            b.transitions.load(Ordering::Relaxed),
+            b.up_secs.load(Ordering::Relaxed),
+            b.down_secs.load(Ordering::Relaxed),
+            hist.join(",")
+        ));
+    }
+    for (tag, map) in [
+        ("platform", &state.platforms),
+        ("endpoint", &state.endpoints),
+        ("country", &state.countries),
+    ] {
+        if let Ok(map) = map.lock() {
+            for (name, p) in map.iter() {
+                out.push_str(&format!("{} {} {} {} {}\n", tag, name, p.requests, p.status_5xx, p.ewma_ms));
+            }
+        }
+    }
+    if let Ok(inc) = state.incidents.lock() {
+        for (at, server, ev) in inc.iter() {
+            out.push_str(&format!("incident {} {} {}\n", at, server, ev));
+        }
+    }
+    if let Ok(h) = state.history.lock() {
+        for s in h.iter() {
+            out.push_str(&format!(
+                "history {} {} {} {} {}\n",
+                s.at, s.req_per_min, s.ewma_ms, s.load_x100, s.status_5xx
+            ));
+        }
+    }
+    let path = stats_file();
+    let tmp = format!("{}.tmp", path);
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn load_stats(state: &State) {
+    let Ok(content) = std::fs::read_to_string(stats_file()) else { return };
+    let mut loaded = 0u64;
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let num = |i: usize| parts.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        match parts[0] {
+            "total" => {
+                state.total_requests.store(num(1), Ordering::Relaxed);
+                state.total_errors.store(num(2), Ordering::Relaxed);
+                state.shed_total.store(num(3), Ordering::Relaxed);
+                loaded = num(1);
+            }
+            "backend" => {
+                if let Some(b) = state.backends.get(num(1) as usize) {
+                    b.requests.store(num(2), Ordering::Relaxed);
+                    b.errors.store(num(3), Ordering::Relaxed);
+                    b.timeouts.store(num(4), Ordering::Relaxed);
+                    b.status_5xx.store(num(5), Ordering::Relaxed);
+                    b.bytes_in.store(num(6), Ordering::Relaxed);
+                    b.bytes_out.store(num(7), Ordering::Relaxed);
+                    b.transitions.store(num(8), Ordering::Relaxed);
+                    b.up_secs.store(num(9), Ordering::Relaxed);
+                    b.down_secs.store(num(10), Ordering::Relaxed);
+                    if let Some(hist) = parts.get(11) {
+                        for (i, v) in hist.split(',').enumerate() {
+                            if let Some(h) = b.hist.get(i) {
+                                h.store(v.parse().unwrap_or(0), Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+            "platform" | "endpoint" | "country" => {
+                if parts.len() >= 5 {
+                    let map = match parts[0] {
+                        "platform" => &state.platforms,
+                        "endpoint" => &state.endpoints,
+                        _ => &state.countries,
+                    };
+                    if let Ok(mut map) = map.lock() {
+                        map.insert(
+                            parts[1].to_string(),
+                            PlatformStat {
+                                requests: num(2),
+                                status_5xx: num(3),
+                                ewma_ms: num(4),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            "incident" => {
+                if parts.len() >= 4 {
+                    if let Ok(mut inc) = state.incidents.lock() {
+                        inc.push_back((num(1), num(2) as usize, parts[3].to_string()));
+                    }
+                }
+            }
+            "history" => {
+                if parts.len() >= 6 {
+                    if let Ok(mut h) = state.history.lock() {
+                        h.push_back(HistorySample {
+                            at: num(1),
+                            req_per_min: num(2),
+                            ewma_ms: num(3),
+                            load_x100: num(4),
+                            status_5xx: num(5),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    state.hist_last_req.store(
+        state.backends.iter().map(|b| b.requests.load(Ordering::Relaxed)).sum(),
+        Ordering::Relaxed,
+    );
+    state.hist_last_5xx.store(
+        state.backends.iter().map(|b| b.status_5xx.load(Ordering::Relaxed)).sum(),
+        Ordering::Relaxed,
+    );
+    if loaded > 0 {
+        println!("[stats] loaded persisted stats ({} total requests)", loaded);
+    }
+}
+
 async fn health_loop(state: Arc<State>, interval_secs: u64) {
     let mut tick = interval_at(
         tokio::time::Instant::now(),
         Duration::from_secs(interval_secs),
     );
+    let mut ticks: u64 = 0;
     loop {
         tick.tick().await;
+        ticks += 1;
         let handles: Vec<_> = (0..state.backends.len())
             .map(|i| tokio::spawn(check_one(state.clone(), i)))
             .collect();
@@ -667,6 +880,9 @@ async fn health_loop(state: Arc<State>, interval_secs: u64) {
         }
         check_alerts(&state, interval_secs);
         sample_history(&state);
+        if ticks % 12 == 0 {
+            save_stats(&state);
+        }
         let (my, rd) = tokio::join!(tcp_latency("127.0.0.1:3306"), tcp_latency("127.0.0.1:6379"));
         if let Ok(mut s) = state.svc_latency_ms.lock() {
             *s = (my, rd);
@@ -872,8 +1088,8 @@ fn status_json(state: &State) -> String {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{}}}",
-                name, p.requests, p.status_5xx, p.ewma_ms
+                "{{\"name\":\"{}\",\"requests\":{},\"status_5xx\":{},\"ewma_ms\":{},\"breaker_open\":{}}}",
+                name, p.requests, p.status_5xx, p.ewma_ms, now_unix() < p.breaker_until
             ));
         }
     }
@@ -906,7 +1122,8 @@ fn status_json(state: &State) -> String {
         }
     }
     out.push_str(&format!(
-        "],\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{}",
+        "],\"shed_total\":{},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{}",
+        state.shed_total.load(Ordering::Relaxed),
         percentile(state, 50),
         percentile(state, 95),
         percentile(state, 99)
@@ -1057,8 +1274,8 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 <section class="grid" id="backends"></section>
 <div class="panels">
 <section class="glass panel wide"><h2>Last hour</h2><canvas class="chart" id="chart" width="1100" height="150"></canvas><div class="legend"><span><i style="background:#38bdf8"></i>requests/min</span><span><i style="background:#e879f9"></i>avg latency ms</span><span><i style="background:#fbbf24"></i>load x100</span></div></section>
-<section class="glass panel"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
-<section class="glass panel"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(since balancer start)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
+<section class="glass panel"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
+<section class="glass panel"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Top countries</h2><div id="countries"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Recent incidents</h2><div id="incidents"><div class="empty">loading…</div></div></section>
 <section class="glass panel wide"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
@@ -1106,7 +1323,7 @@ async function refresh(){
   drawChart(s.history||[]);
   document.getElementById('platforms').innerHTML=(s.platforms&&s.platforms.length)?s.platforms.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
-   return '<div class="slow-row"><b style="min-width:130px">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+   return '<div class="slow-row"><b style="min-width:130px">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No platform traffic yet.</div>';
   document.getElementById('endpoints').innerHTML=(s.endpoints&&s.endpoints.length)?s.endpoints.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
@@ -1237,6 +1454,42 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         .to_string();
     let idempotent = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
     let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string();
+
+    // Circuit breaker per platform: gagal cepat, jangan nunggu upstream mati.
+    if let Some(platform) = state.platform_breaker_open(&pq) {
+        let mut resp = text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            format!(
+                "{{\"success\":false,\"message\":\"Platform {} is temporarily unavailable, please retry shortly\",\"code\":\"PLATFORM_CIRCUIT_OPEN\"}}",
+                platform
+            ),
+        );
+        resp.headers_mut().insert("retry-after", "30".parse().unwrap());
+        return Ok(resp);
+    }
+
+    // Load shedding: antrian global terlalu dalam -> tolak cepat dengan
+    // Retry-After daripada semua request ikut timeout. Env SHED_INFLIGHT.
+    let shed_limit: usize = std::env::var("SHED_INFLIGHT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(250);
+    let inflight_total: usize = state
+        .backends
+        .iter()
+        .map(|b| b.inflight.load(Ordering::Relaxed))
+        .sum();
+    if shed_limit > 0 && inflight_total >= shed_limit {
+        state.shed_total.fetch_add(1, Ordering::Relaxed);
+        let mut resp = text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application/json",
+            "{\"success\":false,\"message\":\"Server is busy, please retry shortly\",\"code\":\"SERVER_BUSY\"}",
+        );
+        resp.headers_mut().insert("retry-after", "5".parse().unwrap());
+        return Ok(resp);
+    }
 
     for idx in state.pick_order(sticky) {
         let b = &state.backends[idx];
@@ -1379,7 +1632,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hist_last_req: AtomicU64::new(0),
         hist_last_5xx: AtomicU64::new(0),
         hist_last_at: AtomicU64::new(now_unix()),
+        shed_total: AtomicU64::new(0),
     });
+    load_stats(&state);
 
     // Cek awal sebelum menerima trafik
     let handles: Vec<_> = (0..state.backends.len())
