@@ -253,6 +253,11 @@ struct State {
     hist_last_5xx: AtomicU64,
     hist_last_at: AtomicU64,
     shed_total: AtomicU64,
+    status_codes: Mutex<HashMap<u16, u64>>,
+    bw_in_bps: AtomicU64,
+    bw_out_bps: AtomicU64,
+    last_bytes_in: AtomicU64,
+    last_bytes_out: AtomicU64,
 }
 
 impl State {
@@ -302,7 +307,14 @@ impl State {
         None
     }
 
+    fn record_status_code(&self, status: u16) {
+        if let Ok(mut map) = self.status_codes.lock() {
+            *map.entry(status).or_insert(0) += 1;
+        }
+    }
+
     fn record_platform(&self, pq: &str, status: u16, ms: u64) {
+        self.record_status_code(status);
         if let Some(name) = Self::platform_name(pq) {
             Self::record_stat(&self.platforms, &name, status, ms);
             // Circuit breaker per platform: jendela 60 detik, >=30 request
@@ -685,6 +697,14 @@ fn sample_history(state: &State) {
     let d_req = total_req.saturating_sub(state.hist_last_req.swap(total_req, Ordering::Relaxed));
     let d_5xx = total_5xx.saturating_sub(state.hist_last_5xx.swap(total_5xx, Ordering::Relaxed));
     let elapsed = now.saturating_sub(last_at).max(1);
+    let total_in: u64 = state.backends.iter().map(|b| b.bytes_in.load(Ordering::Relaxed)).sum();
+    let total_out: u64 = state.backends.iter().map(|b| b.bytes_out.load(Ordering::Relaxed)).sum();
+    let d_in = total_in.saturating_sub(state.last_bytes_in.swap(total_in, Ordering::Relaxed));
+    let d_out = total_out.saturating_sub(state.last_bytes_out.swap(total_out, Ordering::Relaxed));
+    if last_at > 0 && now > last_at {
+        state.bw_in_bps.store(d_in / elapsed, Ordering::Relaxed);
+        state.bw_out_bps.store(d_out / elapsed, Ordering::Relaxed);
+    }
     let ewma = if state.backends.is_empty() {
         0
     } else {
@@ -749,6 +769,11 @@ fn save_stats(state: &State) {
             for (name, p) in map.iter() {
                 out.push_str(&format!("{} {} {} {} {}\n", tag, name, p.requests, p.status_5xx, p.ewma_ms));
             }
+        }
+    }
+    if let Ok(codes) = state.status_codes.lock() {
+        for (code, count) in codes.iter() {
+            out.push_str(&format!("code {} {}\n", code, count));
         }
     }
     if let Ok(inc) = state.incidents.lock() {
@@ -827,6 +852,13 @@ fn load_stats(state: &State) {
                     }
                 }
             }
+            "code" => {
+                if parts.len() >= 3 {
+                    if let Ok(mut codes) = state.status_codes.lock() {
+                        codes.insert(num(1) as u16, num(2));
+                    }
+                }
+            }
             "incident" => {
                 if parts.len() >= 4 {
                     if let Ok(mut inc) = state.incidents.lock() {
@@ -852,6 +884,14 @@ fn load_stats(state: &State) {
     }
     state.hist_last_req.store(
         state.backends.iter().map(|b| b.requests.load(Ordering::Relaxed)).sum(),
+        Ordering::Relaxed,
+    );
+    state.last_bytes_in.store(
+        state.backends.iter().map(|b| b.bytes_in.load(Ordering::Relaxed)).sum(),
+        Ordering::Relaxed,
+    );
+    state.last_bytes_out.store(
+        state.backends.iter().map(|b| b.bytes_out.load(Ordering::Relaxed)).sum(),
         Ordering::Relaxed,
     );
     state.hist_last_5xx.store(
@@ -1128,6 +1168,24 @@ fn status_json(state: &State) -> String {
         percentile(state, 95),
         percentile(state, 99)
     ));
+    out.push_str(&format!(
+        ",\"bandwidth_in_bps\":{},\"bandwidth_out_bps\":{},\"active_connections\":{}",
+        state.bw_in_bps.load(Ordering::Relaxed),
+        state.bw_out_bps.load(Ordering::Relaxed),
+        state.backends.iter().map(|b| b.inflight.load(Ordering::Relaxed)).sum::<usize>()
+    ));
+    out.push_str(",\"status_codes\":[");
+    if let Ok(codes) = state.status_codes.lock() {
+        let mut rows: Vec<(&u16, &u64)> = codes.iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(a.1));
+        for (i, (code, count)) in rows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{{\"code\":{},\"count\":{}}}", code, count));
+        }
+    }
+    out.push(']');
     out.push_str(",\"countries\":[");
     if let Ok(map) = state.countries.lock() {
         let mut rows: Vec<(&String, &PlatformStat)> = map.iter().collect();
@@ -1277,9 +1335,16 @@ footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
 <section class="glass panel"><h2>Top platforms <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="platforms"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Top endpoints <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="endpoints"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Top countries</h2><div id="countries"><div class="empty">loading…</div></div></section>
+<section class="glass panel"><h2>Status codes <span style="color:var(--dim);font-weight:400">(all time)</span></h2><div id="codes"><div class="empty">loading…</div></div></section>
 <section class="glass panel"><h2>Recent incidents</h2><div id="incidents"><div class="empty">loading…</div></div></section>
 <section class="glass panel wide"><h2>Slow requests <span style="color:var(--dim);font-weight:400">(&gt; 2s)</span></h2><div id="slow"><div class="empty">loading…</div></div></section>
 </div>
+<section class="glass panel wide" style="margin-top:14px"><h2>Admin controls</h2>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+<input id="admintoken" type="password" placeholder="Admin token" style="background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 10px;min-width:220px">
+<button id="adminsave" style="background:rgba(255,255,255,.08);border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 14px;cursor:pointer">Save token</button>
+<span id="adminmsg" style="color:var(--dim);font-size:13px">Drain buttons appear after the token is saved in this browser.</span>
+</div><div id="adminbtns" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div></section>
 <footer>traffic-balancer v2 · least-inflight + latency-aware routing</footer>
 </div>
 <script>
@@ -1287,6 +1352,27 @@ function fmt(n){return n.toLocaleString('en-US')}
 function mb(n){return n>=1024?(n/1024).toFixed(1)+' GB':n+' MB'}
 function dur(s){var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+'d ':'')+(h?h+'h ':'')+m+'m'}
 function stat(label,value,note){return '<div class="glass stat"><div class="label">'+label+'</div><div class="value">'+value+'</div><div class="note">'+note+'</div></div>'}
+function adminToken(){try{return localStorage.getItem('bal_admin_token')||''}catch(e){return ''}}
+function renderAdmin(s){
+ var box=document.getElementById('adminbtns');
+ if(!adminToken()){box.innerHTML='';return}
+ box.innerHTML=s.backends.map(function(b,i){
+  var draining=b.state==='draining';
+  return '<button data-drain="'+(i+1)+'" data-on="'+(draining?'off':'on')+'" style="background:'+(draining?'rgba(52,211,153,.15)':'rgba(251,191,36,.12)')+';border:1px solid var(--border);border-radius:8px;color:var(--text);padding:8px 12px;cursor:pointer">'+(draining?'Undrain':'Drain')+' Server '+(i+1)+'</button>';
+ }).join('');
+ box.querySelectorAll('button').forEach(function(btn){btn.onclick=async function(){
+  var r=await fetch('/__drain?server='+btn.dataset.drain+'&state='+btn.dataset.on,{headers:{'x-admin-token':adminToken()}});
+  document.getElementById('adminmsg').textContent=await r.text();
+  refresh();
+ }});
+}
+document.getElementById('adminsave').onclick=function(){
+ var v=document.getElementById('admintoken').value.trim();
+ try{if(v)localStorage.setItem('bal_admin_token',v);else localStorage.removeItem('bal_admin_token')}catch(e){}
+ document.getElementById('admintoken').value='';
+ document.getElementById('adminmsg').textContent=v?'Token saved in this browser.':'Token cleared.';
+ refresh();
+};
 async function refresh(){
  try{
   var s=await (await fetch('/__status')).json();
@@ -1298,6 +1384,8 @@ async function refresh(){
    stat('Load',sv.load[0].toFixed(2),sv.load.join(' / ')+' · '+sv.cpus+' CPU')+
    stat('Free RAM',mb(sv.mem_avail_mb),'of '+mb(sv.mem_total_mb)+' · swap '+mb(sv.swap_used_mb))+
    stat('Latency p95',fmt(s.p95_ms)+' ms','p50 '+fmt(s.p50_ms)+' ms · p99 '+fmt(s.p99_ms)+' ms')+
+   stat('Bandwidth',fmt(Math.round((s.bandwidth_out_bps||0)/1024))+' KB/s','out · in '+fmt(Math.round((s.bandwidth_in_bps||0)/1024))+' KB/s')+
+   stat('Active connections',fmt(s.active_connections||0),'shed total '+fmt(s.shed_total||0))+
    stat('Database / Cache',(s.database_tcp_ms<0?'—':s.database_tcp_ms+'ms')+' <span style="color:var(--dim);font-size:18px">/</span> '+(s.cache_tcp_ms<0?'—':s.cache_tcp_ms+'ms'),'TCP latency');
   document.getElementById('backends').innerHTML=s.backends.map(function(b){
    var pct=Math.min(100,Math.round(b.ewma_ms/10));
@@ -1325,6 +1413,12 @@ async function refresh(){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
    return '<div class="slow-row"><b style="min-width:130px">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
   }).join(''):'<div class="empty">No platform traffic yet.</div>';
+  document.getElementById('codes').innerHTML=(s.status_codes&&s.status_codes.length)?s.status_codes.map(function(c){
+   var pct=s.total_requests?(c.count*100/s.total_requests):0;
+   var col=c.code>=500?'var(--down)':c.code>=400?'var(--deg)':'var(--up)';
+   return '<div class="slow-row"><b style="min-width:70px;color:'+col+'">'+c.code+'</b><span style="color:var(--dim)">'+fmt(c.count)+' req</span><span class="ms" style="color:var(--dim)">'+pct.toFixed(1)+'%</span></div>';
+  }).join(''):'<div class="empty">No responses yet.</div>';
+  renderAdmin(s);
   document.getElementById('endpoints').innerHTML=(s.endpoints&&s.endpoints.length)?s.endpoints.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
    return '<div class="slow-row"><b style="min-width:190px;font-family:ui-monospace,Menlo,monospace;font-weight:600">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
@@ -1633,6 +1727,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hist_last_5xx: AtomicU64::new(0),
         hist_last_at: AtomicU64::new(now_unix()),
         shed_total: AtomicU64::new(0),
+        status_codes: Mutex::new(HashMap::new()),
+        bw_in_bps: AtomicU64::new(0),
+        bw_out_bps: AtomicU64::new(0),
+        last_bytes_in: AtomicU64::new(0),
+        last_bytes_out: AtomicU64::new(0),
     });
     load_stats(&state);
 
