@@ -264,6 +264,7 @@ struct State {
     hist_min_last_req: AtomicU64,
     hist_min_last_5xx: AtomicU64,
     platform_trend: Mutex<HashMap<String, (u64, u64, u64)>>, // name -> (hour, prev_hour_req, hour_start_count)
+    breaker_trips: AtomicU64,
 }
 
 impl State {
@@ -356,6 +357,7 @@ impl State {
                 }
             }
             if tripped {
+                self.breaker_trips.fetch_add(1, Ordering::Relaxed);
                 let msg = format!(
                     "🟠 Platform {} circuit breaker open: >50% 5xx in the last minute, fast-failing for 60s",
                     name
@@ -692,16 +694,43 @@ fn check_alerts(state: &Arc<State>, interval_secs: u64) {
             let top = state
                 .platforms
                 .lock()
-                .ok()
-                .and_then(|m| m.iter().max_by_key(|(_, p)| p.requests).map(|(n, p)| format!("{} ({} req)", n, p.requests)))
-                .unwrap_or_else(|| "-".to_string());
+                .map(|m| {
+                    let mut rows: Vec<(&String, &PlatformStat)> =
+                        m.iter().filter(|(n, _)| n.as_str() != "quickplay").collect();
+                    rows.sort_by(|a, b| b.1.requests.cmp(&a.1.requests));
+                    rows.iter()
+                        .take(5)
+                        .map(|(n, p)| format!("{} {}", n, p.requests))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|_| "-".to_string());
+            let codes = state
+                .status_codes
+                .lock()
+                .map(|m| {
+                    let mut rows: Vec<(&u16, &u64)> = m.iter().collect();
+                    rows.sort_by(|a, b| b.1.cmp(a.1));
+                    rows.iter()
+                        .take(6)
+                        .map(|(c, n)| format!("{}:{}", c, n))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let bytes_out: u64 =
+                state.backends.iter().map(|b| b.bytes_out.load(Ordering::Relaxed)).sum();
             let incidents = state.incidents.lock().map(|i| i.len()).unwrap_or(0);
             msgs.push(format!(
-                "📊 Daily report (since balancer start): {} requests, {} 5xx ({:.2}%), top platform {}, {} incidents logged, {}/{} servers healthy",
+                "📊 Daily report (all time): {} requests, {} 5xx ({:.2}%), top platforms [{}], status codes [{}], {:.1} MB served, {} shed, {} platform breaker trips, {} incidents logged, {}/{} servers healthy",
                 total_req,
                 total_5xx,
                 if total_req > 0 { total_5xx as f64 * 100.0 / total_req as f64 } else { 0.0 },
                 top,
+                codes,
+                bytes_out as f64 / 1048576.0,
+                state.shed_total.load(Ordering::Relaxed),
+                state.breaker_trips.load(Ordering::Relaxed),
                 incidents,
                 state.healthy_count(),
                 state.backends.len()
@@ -832,6 +861,7 @@ fn save_stats(state: &State) {
             }
         }
     }
+    out.push_str(&format!("trips {}\n", state.breaker_trips.load(Ordering::Relaxed)));
     if let Ok(daily) = state.daily.lock() {
         let cutoff = (now_unix() + 7 * 3600) / 86400;
         for ((server, day), (up, down)) in daily.iter() {
@@ -933,6 +963,9 @@ fn load_stats(state: &State) {
                         );
                     }
                 }
+            }
+            "trips" => {
+                state.breaker_trips.store(num(1), Ordering::Relaxed);
             }
             "daily" => {
                 if parts.len() >= 5 {
@@ -1349,6 +1382,38 @@ fn status_json(state: &State) -> String {
             ));
         }
     }
+    {
+        // SLO bulan berjalan (WIB): uptime gabungan semua server dari data harian.
+        let today = (now_unix() + 7 * 3600) / 86400;
+        // hari pertama bulan: aproksimasi dari tanggal via epoch days -> pakai 30 hari terakhir
+        let (mut up, mut down) = (0u64, 0u64);
+        if let Ok(daily) = state.daily.lock() {
+            for ((_, day), (u, d)) in daily.iter() {
+                if *day + 30 > today && *day <= today {
+                    up += u;
+                    down += d;
+                }
+            }
+        }
+        let slo_pct = if up + down > 0 {
+            (up as f64 * 10000.0 / (up + down) as f64).round() / 100.0
+        } else {
+            100.0
+        };
+        // Error budget 99.9% dari 30 hari, dikurangi downtime rata-rata per server.
+        let budget_total_min = 30.0 * 24.0 * 60.0 * 0.001;
+        let down_avg_min = if state.backends.is_empty() {
+            0.0
+        } else {
+            down as f64 / state.backends.len() as f64 / 60.0
+        };
+        let budget_left_min = (budget_total_min - down_avg_min).max(0.0);
+        out.push_str(&format!(
+            ",\"slo_pct\":{},\"slo_budget_left_min\":{}",
+            slo_pct,
+            (budget_left_min * 10.0).round() / 10.0
+        ));
+    }
     out.push_str("],\"history_min\":[");
     if let Ok(h) = state.history_min.lock() {
         for (i, x) in h.iter().enumerate() {
@@ -1423,7 +1488,11 @@ const DASHBOARD: &str = r##"<!doctype html>
 <meta property="og:site_name" content="Traffic Balancer">
 <meta property="og:title" content="Traffic Balancer — Live Server Monitoring">
 <meta property="og:description" content="8 backend servers · latency-aware routing · health, load, RAM and slow requests in real time.">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="https://api.vorta.tech/__og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://api.vorta.tech/__og.png">
 <meta name="twitter:title" content="Traffic Balancer — Live Server Monitoring">
 <meta name="twitter:description" content="8 backend servers · latency-aware routing · health, load, RAM and slow requests in real time.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='.5' stop-color='%23818cf8'/%3E%3Cstop offset='1' stop-color='%23e879f9'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='100' height='100' rx='24' fill='%230a0e1a'/%3E%3Ccircle cx='50' cy='50' r='26' fill='none' stroke='url(%23g)' stroke-width='9'/%3E%3Ccircle cx='50' cy='50' r='8' fill='url(%23g)'/%3E%3C/svg%3E">
@@ -1542,6 +1611,7 @@ async function refresh(){
    stat('Latency p95',fmt(s.p95_ms)+' ms','p50 '+fmt(s.p50_ms)+' ms · p99 '+fmt(s.p99_ms)+' ms')+
    stat('Bandwidth',fmt(Math.round((s.bandwidth_out_bps||0)/1024))+' KB/s','out · in '+fmt(Math.round((s.bandwidth_in_bps||0)/1024))+' KB/s')+
    stat('Active connections',fmt(s.active_connections||0),'shed total '+fmt(s.shed_total||0))+
+   stat('SLO 30d',s.slo_pct.toFixed(2)+'%','target 99.9% · budget left '+fmt(Math.round(s.slo_budget_left_min))+' min')+
    stat('Database / Cache',(s.database_tcp_ms<0?'—':s.database_tcp_ms+'ms')+' <span style="color:var(--dim);font-size:18px">/</span> '+(s.cache_tcp_ms<0?'—':s.cache_tcp_ms+'ms'),'TCP latency');
   document.getElementById('backends').innerHTML=s.backends.map(function(b){
    var pct=Math.min(100,Math.round(b.ewma_ms/10));
@@ -1639,6 +1709,15 @@ async fn handle(req: Request<Incoming>, state: Arc<State>) -> Result<Response<Bo
         }
         "/__metrics" => {
             return Ok(text(StatusCode::OK, "text/plain; version=0.0.4", metrics_text(&state)));
+        }
+        "/__og.png" => {
+            let body = Full::new(Bytes::from_static(include_bytes!("../og.png"))).map_err(|e| match e {}).boxed_unsync();
+            let mut resp = Response::new(body);
+            resp.headers_mut()
+                .insert("content-type", "image/png".parse().unwrap());
+            resp.headers_mut()
+                .insert("cache-control", "public, max-age=86400".parse().unwrap());
+            return Ok(resp);
         }
         "/__dashboard" => {
             return Ok(text(StatusCode::OK, "text/html; charset=utf-8", DASHBOARD));
@@ -1901,6 +1980,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hist_min_last_req: AtomicU64::new(0),
         hist_min_last_5xx: AtomicU64::new(0),
         platform_trend: Mutex::new(HashMap::new()),
+        breaker_trips: AtomicU64::new(0),
     });
     load_stats(&state);
 
