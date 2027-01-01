@@ -1277,8 +1277,15 @@ fn status_json(state: &State) -> String {
                 .and_then(|t| t.get(name.as_str()).copied())
                 .map(|(_, prev, start)| {
                     let cur = p.requests.saturating_sub(start);
-                    let pct = if prev > 0 {
-                        ((cur as f64 - prev as f64) * 100.0 / prev as f64).round() as i64
+                    // Normalisasi jam berjalan: bandingkan laju per menit,
+                    // bukan total parsial vs jam penuh sebelumnya (semua
+                    // platform kelihatan -50% di awal jam). 5 menit pertama
+                    // disembunyikan (0) karena sampelnya terlalu kecil.
+                    let elapsed = (now_unix() % 3600) as f64;
+                    let pct = if prev > 0 && elapsed >= 300.0 {
+                        let rate_cur = cur as f64 / elapsed;
+                        let rate_prev = prev as f64 / 3600.0;
+                        ((rate_cur - rate_prev) * 100.0 / rate_prev).round() as i64
                     } else {
                         0
                     };
@@ -1570,7 +1577,20 @@ canvas.chart{width:100%;height:150px;display:block}
 .slow-row .ms{margin-left:auto;font-weight:650;color:var(--deg);font-variant-numeric:tabular-nums}
 .empty{color:var(--dim);font-size:13px}
 footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
-@media(max-width:560px){.wrap{padding:24px 14px 36px}h1{font-size:22px}.stat .value{font-size:24px}}
+.plat-row{display:grid;grid-template-columns:22px 1fr auto;gap:3px 10px;align-items:center;padding:9px 0;border-top:1px solid rgba(255,255,255,.07);font-size:13px}
+.plat-row:first-of-type{border-top:none}
+.plat-row img{width:22px;height:22px;border-radius:6px;object-fit:cover}
+.plat-row .pname{font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.plat-row .pstats{grid-column:2/4;display:flex;gap:6px 16px;flex-wrap:wrap;color:var(--dim);font-size:12.5px;font-variant-numeric:tabular-nums}
+.plat-row .pstats span{white-space:nowrap}
+.plat-row .pstats .right{margin-left:auto;display:flex;gap:14px}
+.ep-row{display:grid;grid-template-columns:1fr auto;gap:3px 10px;padding:9px 0;border-top:1px solid rgba(255,255,255,.07);font-size:13px}
+.ep-row:first-of-type{border-top:none}
+.ep-row .ename{font-family:ui-monospace,Menlo,monospace;font-weight:600;word-break:break-all}
+.ep-row .pstats{grid-column:1/3;display:flex;gap:6px 16px;flex-wrap:wrap;color:var(--dim);font-size:12.5px;font-variant-numeric:tabular-nums}
+.ep-row .pstats span{white-space:nowrap}
+.ep-row .pstats .right{margin-left:auto}
+@media(max-width:560px){.wrap{padding:24px 14px 36px}h1{font-size:22px}.stat .value{font-size:24px}.panel{padding:16px 14px}}
 </style></head>
 <body>
 <div class="bg"></div><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div>
@@ -1660,7 +1680,7 @@ async function refresh(){
   }).join('');
   document.getElementById('platforms').innerHTML=(s.platforms&&s.platforms.length)?s.platforms.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
-   return '<div class="slow-row"><img src="/logo/'+p.name+'.png" alt="" onerror="this.remove()" style="width:22px;height:22px;border-radius:6px;object-fit:cover;flex:none"><b style="min-width:118px">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span>'+(p.trend_pct?'<span style="color:'+(p.trend_pct>0?'var(--up)':'var(--down)')+';font-size:12px">'+(p.trend_pct>0?'▲ +':'▼ ')+p.trend_pct+'% /h</span>':'')+'</div>';
+   return '<div class="plat-row"><img src="/logo/'+p.name+'.png" alt="" onerror="this.remove()"><span class="pname">'+p.name+(p.breaker_open?' <span style="color:var(--deg);font-size:11px">BREAKER OPEN</span>':'')+'</span><span></span><div class="pstats"><span>'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="right"><span>'+fmt(p.ewma_ms)+' ms</span>'+(p.trend_pct?'<span style="color:'+(p.trend_pct>0?'var(--up)':'var(--down)')+'">'+(p.trend_pct>0?'▲ +':'▼ ')+p.trend_pct+'% /h</span>':'')+'</span></div></div>';
   }).join(''):'<div class="empty">No platform traffic yet.</div>';
   document.getElementById('codes').innerHTML=(s.status_codes&&s.status_codes.length)?s.status_codes.map(function(c){
    var pct=s.total_requests?(c.count*100/s.total_requests):0;
@@ -1669,7 +1689,7 @@ async function refresh(){
   }).join(''):'<div class="empty">No responses yet.</div>';
   document.getElementById('endpoints').innerHTML=(s.endpoints&&s.endpoints.length)?s.endpoints.map(function(p){
    var rate=p.requests?(p.status_5xx*100/p.requests):0;
-   return '<div class="slow-row"><b style="min-width:190px;font-family:ui-monospace,Menlo,monospace;font-weight:600">'+p.name+'</b><span style="color:var(--dim)">'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="ms" style="color:var(--dim)">'+fmt(p.ewma_ms)+' ms</span></div>';
+   return '<div class="ep-row"><span class="ename">'+p.name+'</span><span></span><div class="pstats"><span>'+fmt(p.requests)+' req</span><span style="color:'+(rate>5?'var(--down)':rate>1?'var(--deg)':'var(--dim)')+'">'+fmt(p.status_5xx)+' 5xx ('+rate.toFixed(1)+'%)</span><span class="right">'+fmt(p.ewma_ms)+' ms</span></div></div>';
   }).join(''):'<div class="empty">No endpoint traffic yet.</div>';
   document.getElementById('countries').innerHTML=(s.countries&&s.countries.length)?s.countries.map(function(p){
    var flag=p.name.split('').map(function(ch){return String.fromCodePoint(127397+ch.charCodeAt(0))}).join('');
